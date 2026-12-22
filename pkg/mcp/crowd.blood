@@ -1,0 +1,233 @@
+namespace mcp
+
+@derive(Eq, Ord, Hash)
+pub enum Change { Tools, Prompts, Resources, Resource { uri: str } }
+
+pub shareable service Changes default Changes.None { fn announce(change: Change); }
+
+pub layer Changes.None: Changes { fn announce(_change: Change) {} }
+
+@derive(Eq, Ord, Hash)
+pub struct Interest {
+    pub tools: bool = false
+    pub prompts: bool = false
+    pub resources: bool = false
+    pub uris: Vec<str> = []
+}
+
+pub const MOST_WATCHED_BYTES: u64 = 16_384
+pub const SUBSCRIPTION_KEY: str = "io.modelcontextprotocol/subscriptionId"
+
+@derive(Eq, Ord, Hash)
+struct Seat {
+    session: str = ""
+    owner: str = ""
+    request: str = ""
+    stream: u64 = 0
+    greeted: bool = false
+    interest: Interest = Interest {}
+    due: Interest = Interest {}
+    beats: bool = false
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Crowd {
+    next: u64 = 1
+    most: u64 = 1_024
+    seats: Vec<Seat> = []
+    closing: bool = false
+}
+
+pub fn Crowd.of(most: u64) -> Crowd { Crowd { most } }
+
+pub fn Crowd.len(c: Crowd) -> u64 { c.seats.len() }
+
+pub fn Crowd.listen(mut c: Crowd, request: str, interest: Interest) -> Option<u64> {
+    let stream = c.next
+    if !c.sit(Seat { request: request.clone(), stream, interest: interest.clone() }) { return .None }
+    c.next += 1
+    .Some(stream)
+}
+
+pub fn Crowd.admit(mut c: Crowd, session: str, owner: str, interest: Interest) -> bool {
+    c.sit(Seat { session: session.clone(), owner: owner.clone(), greeted: true, interest: interest.clone() })
+}
+
+pub fn Crowd.knows(mut c: Crowd, session: str, owner: str) -> bool {
+    let .Some(at) = c.seat_of(session, owner) else { return false }
+    let seat = c.seats[at].clone()
+    c.drop_seat(at)
+    c.seats.push(seat)
+    true
+}
+
+pub fn Crowd.watch(mut c: Crowd, session: str, owner: str, uri: str, on: bool) -> bool {
+    let .Some(at) = c.seat_of(session, owner) else { return false }
+    let seat = c.seats[at].clone()
+    if on {
+        if !seat.interest.add(uri) { return false }
+    } else {
+        seat.interest.remove(uri)
+        seat.due.remove(uri)
+    }
+    c.seats[at] = seat
+    true
+}
+
+pub fn Crowd.join(mut c: Crowd, session: str, owner: str) -> Option<u64> {
+    let .Some(at) = c.seat_of(session, owner) else { return .None }
+    if c.closing { return .None }
+    let stream = c.next
+    c.next += 1
+    c.seats[at].stream = stream
+    c.seats[at].beats = true
+    .Some(stream)
+}
+
+pub fn Crowd.dismiss(mut c: Crowd, session: str, owner: str) -> bool {
+    let .Some(at) = c.seat_of(session, owner) else { return false }
+    c.drop_seat(at)
+    true
+}
+
+pub fn Crowd.leave(mut c: Crowd, stream: u64) {
+    let .Some(at) = c.stream_at(stream) else { return }
+    if c.seats[at].session.len() == 0 { c.drop_seat(at) } else { c.seats[at].stream = 0 }
+}
+
+pub fn Crowd.announce(mut c: Crowd, change: Change) -> bool {
+    let heard = false
+    for at in 0..c.seats.len() {
+        let seat = c.seats[at].clone()
+        if !seat.interest.covers(change) { continue }
+        seat.due.note(change)
+        if seat.stream > 0 { heard = true }
+        c.seats[at] = seat
+    }
+    heard
+}
+
+pub fn Crowd.beat(mut c: Crowd) -> bool {
+    let streams = false
+    for at in 0..c.seats.len() {
+        if c.seats[at].stream == 0 { continue }
+        c.seats[at].beats = true
+        streams = true
+    }
+    streams
+}
+
+pub fn Crowd.close(mut c: Crowd) { c.closing = true }
+
+pub fn Crowd.take(mut c: Crowd, stream: u64, most_bytes: u64) -> Option<Taken> {
+    let .Some(at) = c.stream_at(stream) else { return .None }
+    let seat = c.seats[at].clone()
+    let text = ""
+    if !seat.greeted {
+        seat.greeted = true
+        text.push(frame(seat.greeting()))
+    }
+    while text.len() < most_bytes && seat.due.first() is .Some(change) {
+        seat.due.forget(change)
+        text.push(frame(seat.notice(change)))
+    }
+    if text.len() == 0 && seat.beats { text.push(BEAT) }
+    if text.len() > 0 { seat.beats = false }
+    let ended = c.closing && seat.due.first() is .None
+    if ended && seat.request.len() > 0 { text.push(frame("{\"jsonrpc\":\"2.0\",\"id\":${seat.request},\"result\":{\"resultType\":\"complete\",\"_meta\":${seat.label()}}}")) }
+    c.seats[at] = seat
+    if ended { c.leave(stream) }
+    .Some(Taken { text, ended })
+}
+
+const BEAT: str = ": \n\n"
+
+fn Interest.any(i: Interest) -> bool { i.tools || i.prompts || i.resources || i.uris.len() > 0 }
+
+fn Interest.add(mut i: Interest, uri: str) -> bool {
+    if i.uris.contains(uri) { return true }
+    let held: u64 = uri.len() + 8
+    for known in i.uris { held += known.len() + 8 }
+    if held > MOST_WATCHED_BYTES { return false }
+    i.uris.push(uri.clone())
+    true
+}
+
+priv fn Interest.remove(mut i: Interest, uri: str) { i.uris = [ u.clone() for u in i.uris if u != uri ] }
+
+priv fn Interest.covers(i: Interest, change: Change) -> bool {
+    match change { .Tools => i.tools, .Prompts => i.prompts, .Resources => i.resources, .Resource { uri } => i.uris.contains(uri) }
+}
+
+priv fn Interest.note(mut i: Interest, change: Change) {
+    match change {
+        .Tools => i.tools = true,
+        .Prompts => i.prompts = true,
+        .Resources => i.resources = true,
+        .Resource { uri } => if !i.uris.contains(uri) { i.uris.push(uri.clone()) },
+    }
+}
+
+priv fn Interest.forget(mut i: Interest, change: Change) {
+    match change {
+        .Tools => i.tools = false,
+        .Prompts => i.prompts = false,
+        .Resources => i.resources = false,
+        .Resource { uri } => i.remove(uri),
+    }
+}
+
+priv fn Interest.first(i: Interest) -> Option<Change> {
+    if i.tools { return .Some(.Tools) }
+    if i.prompts { return .Some(.Prompts) }
+    if i.resources { return .Some(.Resources) }
+    if i.uris.len() > 0 { .Some(.Resource(i.uris[0].clone())) } else { .None }
+}
+
+priv fn Seat.label(s: Seat) -> str { "{\"$SUBSCRIPTION_KEY\":${s.request}}" }
+
+priv fn Seat.greeting(s: Seat) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if s.interest.tools { w.field_bool("toolsListChanged", true) }
+    if s.interest.prompts { w.field_bool("promptsListChanged", true) }
+    if s.interest.resources { w.field_bool("resourcesListChanged", true) }
+    if s.interest.uris.len() > 0 { w.field<Vec<str>>("resourceSubscriptions", s.interest.uris) }
+    w.end_object()
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":${s.label()},\"notifications\":${w.finish()}}}"
+}
+
+priv fn Seat.notice(s: Seat, change: Change) -> str {
+    let method = match change {
+        .Tools => "tools/list_changed",
+        .Prompts => "prompts/list_changed",
+        .Resources => "resources/list_changed",
+        .Resource { .. } => "resources/updated",
+    }
+    let fields: Vec<str> = []
+    if s.request.len() > 0 { fields.push("\"_meta\":${s.label()}") }
+    if change is .Resource { uri } { fields.push("\"uri\":${std.json.encode<str>(uri)}") }
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/$method\",\"params\":{${std.text.join(fields, ",")}}}"
+}
+
+priv fn Crowd.sit(mut c: Crowd, move seat: Seat) -> bool {
+    if c.closing { return false }
+    if c.seats.len() >= c.most {
+        let .Some(idle) = c.seats.find_index({ s => s.stream == 0 }) else { return false }
+        c.drop_seat(idle)
+    }
+    c.seats.push(seat)
+    true
+}
+
+priv fn Crowd.seat_of(c: Crowd, session: str, owner: str) -> Option<u64> {
+    if session.len() == 0 { return .None }
+    c.seats.find_index({ s => s.session == session && s.owner == owner })
+}
+
+priv fn Crowd.stream_at(c: Crowd, stream: u64) -> Option<u64> {
+    if stream == 0 { return .None }
+    c.seats.find_index({ s => s.stream == stream })
+}
+
+priv fn Crowd.drop_seat(mut c: Crowd, at: u64) { let _ = try c.seats.remove(at) }

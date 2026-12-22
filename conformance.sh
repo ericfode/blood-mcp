@@ -19,8 +19,8 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 
-(cd "$work" && npm init -y >/dev/null && npm install --silent @modelcontextprotocol/conformance@0.2.0 @modelcontextprotocol/ext-apps@2.2.0)
-cp page_host.mjs "$work"
+(cd "$work" && npm init -y >/dev/null && npm install --silent @modelcontextprotocol/conformance@0.2.0 @modelcontextprotocol/ext-apps@2.2.0 @modelcontextprotocol/sdk@1.32.3)
+cp page_host.mjs standing_host.mjs "$work"
 node "$work/page_host.mjs" "$work/page"
 node client_host.mjs "$work/client"
 
@@ -58,7 +58,7 @@ call_old() {
 }
 call_old wait_until_left text/event-stream &
 sleep 0.3
-call_old stop_server application/json
+node "$work/standing_host.mjs" "http://localhost:$port/mcp"
 for _ in $(seq 100); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$server" 2>/dev/null; then echo "FAIL the server does not stop"; exit 1; fi
 wait "$server" || { echo "FAIL the server stopped with an error"; exit 1; }

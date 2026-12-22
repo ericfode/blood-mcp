@@ -7,13 +7,18 @@ pub enum ServeError {
 }
 
 priv const ENDPOINT: u32 = 1
+priv const STANDS: u32 = 2
+priv const ENDS: u32 = 3
 
 pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate, Runway } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, site.path, ENDPOINT, http.RoutePolicy { max_body: .Some(site.max_body), body_plan: .Worker { max_bytes: .Some(site.max_body) } })?
+        if !site.server.announces { return }
+        b.add(.Get, site.path, STANDS, http.RoutePolicy { body_plan: .Worker {} })?
+        b.add(.Delete, site.path, ENDS, http.RoutePolicy { body_plan: .Worker {} })?
     }
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if req.route_id() == ENDPOINT { return .Reply(site.answer(req)) }
+        if req.route_id() >= ENDPOINT && req.route_id() <= ENDS { return .Reply(site.answer(req)) }
         .Reply(if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(404) })
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -31,9 +36,17 @@ pub layer Hands(move site: Site): http.WorkerHandler needs { mcp.Tools, mcp.Reso
             .Asked(work) => {
                 if !work.wants_stream() || !takes_events(req) { return .Reply(site.call(work)) }
                 match Runway.launch(meta, work) {
-                    .Some(flight) => .Pull { head: event_head(), flight: http.FlightId.new(flight) },
+                    .Some(flight) => flown(flight),
                     .None => .Reply(site.call(work)),
                 }
+            },
+            .Heard { id, interest } => match Runway.listen(meta, id, interest) {
+                .Some(flight) => flown(flight),
+                .None => .Reply(site.no_stream(id)),
+            },
+            .Joined { session, owner } => match Runway.join(meta, session, owner) {
+                .Some(flight) => flown(flight),
+                .None => .Reply(http.Response.status(503)),
             },
         }
     }
@@ -54,6 +67,8 @@ pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.Worker
             let running = fork { pool.run() }
             let slow = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..site.slow_calls { slow.push_linear(fork { site.run_slow_calls() }) }
+            let over = std.sync.WaitFlag.new()
+            let beats = fork { beat_until(over, site.beat_ms) }
             let how: Option<ServeError> = try {
                 bound.run()?
                 .None
@@ -63,6 +78,9 @@ pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.Worker
             }
             pool.close()
             Runway.close()
+            over.notify_all()
+            std.tasks.Task.join_ok<()>(move beats)
+            std.sync.WaitFlag.close(move over)
             std.tasks.Task.join_ok<()>(move running)
             Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move slow, { move task => std.tasks.Task.join_ok<()>(move task) })
             how
@@ -74,6 +92,12 @@ pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.Worker
 priv fn Site.run_slow_calls(site: Site) needs { mcp.Tools, Runway } {
     while Runway.next() is .Some((flight, work)) { Runway.finish(flight, site.server.finish(work, mcp.Tools.call(work.call)).body) }
 }
+
+priv fn beat_until(over: std.sync.WaitFlag, every_ms: u64) needs { Runway } {
+    while !over.wait_timeout(every_ms * 1_000_000) { Runway.beat() }
+}
+
+priv fn flown(flight: u64) -> http.Outcome { .Pull { head: event_head(), flight: http.FlightId.new(flight) } }
 
 priv fn event_head() -> http.ResponseHead {
     let headers = http.ClientHeaders.new()

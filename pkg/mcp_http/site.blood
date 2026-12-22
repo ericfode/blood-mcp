@@ -8,6 +8,7 @@ pub struct Site {
     pub origins: Vec<str> = []
     pub max_body: u64 = DEFAULT_MAX_BODY
     pub slow_calls: u64 = 4
+    pub beat_ms: u64 = 20_000
 }
 
 pub enum Admission {
@@ -20,29 +21,78 @@ pub shareable service Gate default Gate.Open { fn admit(request: http.Request) -
 pub layer Gate.Open: Gate { fn admit(_request: http.Request) -> Admission { .Allow(mcp.Caller {}) } }
 
 pub fn Site.answer(site: Site, request: http.Request) -> http.Response needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate } {
-    match site.open(request) { .Said(response) => response, .Asked(work) => site.call(work) }
+    provide { Runway.None } {
+        match site.open(request) {
+            .Said(response) => response,
+            .Asked(work) => site.call(work),
+            .Heard { id, .. } => sent(mcp.unheard(id, NO_STREAM)),
+            .Joined { .. } => http.Response.wrong_method("POST"),
+        }
+    }
 }
+
+const NO_STREAM: str = "This server has no room for another standing stream"
+priv const SESSION_HEADER: str = "Mcp-Session-Id"
 
 enum Turn {
     Said { response: http.Response }
     Asked { work: mcp.Work }
+    Heard { id: str, interest: mcp.Interest }
+    Joined { session: str, owner: str }
 }
 
-fn Site.open(site: Site, request: http.Request) -> Turn needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate } {
-    if !(request.method() is .Post) { return .Said(http.Response.wrong_method("POST")) }
+fn Site.open(site: Site, request: http.Request) -> Turn needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate, Runway } {
+    let posts = request.method() is .Post
+    if !posts && !(site.server.announces && (request.method() is .Get || request.method() is .Delete)) { return .Said(http.Response.wrong_method("POST")) }
     if request.header("Origin") is .Some(origin) && !site.trusts(origin) { return .Said(denied(403, "This origin is not allowed", "")) }
-    if !is_json(request.header("Content-Type") ?? "") { return .Said(denied(415, "Send application/json", "")) }
+    if posts && !is_json(request.header("Content-Type") ?? "") { return .Said(denied(415, "Send application/json", "")) }
     if request.body_bytes().len() > site.max_body { return .Said(denied(413, "The request is larger than ${site.max_body} bytes", "")) }
     match Gate.admit(request) {
         .Deny { status, message, challenge } => .Said(denied(status, message, challenge)),
-        .Allow { caller } => match site.server.open(caller, request.body_bytes(), { name => request.header(name) }) {
-            .Answered(answer) => .Said(sent(answer)),
-            .Ready(work) => .Asked(work),
+        .Allow { caller } => if posts { site.post(request, caller) } else { site.stand(request, caller) },
+    }
+}
+
+priv fn Site.post(site: Site, request: http.Request, caller: mcp.Caller) -> Turn needs { mcp.Tools, mcp.Resources, mcp.Prompts, Runway } {
+    let session = if site.server.announces { old_session(request) } else { "" }
+    if session.len() > 0 && !Runway.knows(session, caller.id) { return .Said(denied(404, NO_SESSION, "")) }
+    match site.server.open(caller, request.body_bytes(), { name => request.header(name) }) {
+        .Answered(answer) => {
+            let response = sent(answer)
+            if !answer.opens || !site.server.announces || session.len() > 0 { return .Said(response) }
+            match Runway.admit(caller.id, site.server.everything()) { .Some(id) => .Said((move response).with_header(SESSION_HEADER, id)), .None => .Said(response) }
+        },
+        .Ready(work) => .Asked(work),
+        .Listens { id, interest } => .Heard { id, interest },
+        .Watches { id, uri, on } => {
+            let done = session.len() > 0 && Runway.watch(session, caller.id, uri, on)
+            .Said(sent(if done { mcp.watched(id) } else { mcp.unheard(id, if session.len() > 0 { "This session watches too many resources" } else { "Watching a resource needs a session" }) }))
         },
     }
 }
 
+priv fn Site.stand(site: Site, request: http.Request, caller: mcp.Caller) -> Turn needs { Runway } {
+    let session = old_session(request)
+    if session.len() == 0 { return .Said(denied(400, "This needs a session", "")) }
+    if request.method() is .Delete {
+        return .Said(if Runway.dismiss(session, caller.id) { http.Response.empty(204) } else { denied(404, NO_SESSION, "") })
+    }
+    if !takes_events(request) { return .Said(denied(406, "Accept text/event-stream", "")) }
+    if Runway.knows(session, caller.id) { .Joined { session, owner: caller.id.clone() } } else { .Said(denied(404, NO_SESSION, "")) }
+}
+
+priv const NO_SESSION: str = "This session has ended"
+
+priv fn old_session(request: http.Request) -> str {
+    match request.header(mcp.VERSION_HEADER) {
+        .Some(name) if mcp.Version.parse(name) is .Some(v) && !v.has_handshake() => "",
+        _ => request.header(SESSION_HEADER) ?? "",
+    }
+}
+
 fn Site.call(site: Site, work: mcp.Work) -> http.Response needs { mcp.Tools } { sent(site.server.finish(work, mcp.Tools.call(work.call))) }
+
+fn Site.no_stream(site: Site, id: str) -> http.Response { sent(mcp.unheard(id, NO_STREAM)) }
 
 fn takes_events(request: http.Request) -> bool { (try std.text.find_fold_from(request.header("Accept") ?? "", "text/event-stream", 0)).is_ok() }
 

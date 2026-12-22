@@ -1,0 +1,182 @@
+namespace mcp.crowd_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, TalksFirst, ForgetsWhileAway, TellsAll, HearsOnce }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Topic { Tools, Prompts, A, B }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { Listen, Join, Watch, Unwatch, Announce { topic: Topic }, Take, Leave, Beat, Close }
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    pub crowd: mcp.Crowd = mcp.Crowd.of(2)
+    pub old: bool
+    pub stream: u64 = 0
+    pub joined: u64 = 0
+    pub listened: bool = false
+    pub greeted: bool = false
+    pub finished: bool = false
+    pub watching: bool = false
+    pub owed: Vec<Topic> = []
+    pub early: bool = false
+    pub uninvited: bool = false
+    pub lost: bool = false
+    pub unfinished: bool = false
+}
+
+@derive(Copy)
+priv struct Room { priv bug: Bug }
+
+priv const TOPICS: [Topic; 4] = [Topic.Tools, Topic.Prompts, Topic.A, Topic.B]
+
+priv fn change_of(t: Topic) -> mcp.Change {
+    match t { .Tools => .Tools, .Prompts => .Prompts, .A => .Resource("a://a"), .B => .Resource("b://b") }
+}
+
+priv fn mark_of(t: Topic) -> str {
+    match t { .Tools => "notifications/tools/list_changed", .Prompts => "notifications/prompts/list_changed", .A => "a://a\"}}", .B => "b://b\"}}" }
+}
+
+impl verify.Named<Act> for Room {
+    fn action_name(m: Room, a: Act) -> str {
+        match a {
+            .Listen => "listen",
+            .Join => "join",
+            .Watch => "watch",
+            .Unwatch => "unwatch",
+            .Announce { .. } => "announce",
+            .Take => "take",
+            .Leave => "leave",
+            .Beat => "beat",
+            .Close => "close",
+        }
+    }
+}
+
+priv fn World.wants(w: World, t: Topic) -> bool {
+    if w.old { t is .Tools || t is .A && w.watching } else { w.listened && (t is .Tools || t is .A) }
+}
+
+priv fn World.read(mut w: World, taken: mcp.Taken) {
+    if taken.text.len() > 0 && !w.old && !w.greeted {
+        if !taken.text.starts_with("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\"") { w.early = true }
+        w.greeted = true
+    }
+    for t in TOPICS {
+        if !taken.text.contains(mark_of(t)) { continue }
+        if !w.owed.contains(t) { w.uninvited = true }
+        w.owed = [ o for o in w.owed if o != t ]
+    }
+    if taken.text.len() == 0 && w.owed.len() > 0 { w.lost = true }
+    if taken.ended {
+        if w.owed.len() > 0 { w.lost = true }
+        if !w.old && !taken.text.contains("\"resultType\":\"complete\"") { w.unfinished = true }
+        w.finished = true
+        w.stream = 0
+    }
+}
+
+impl verify.Model<World, Act> for Room {
+    fn init(m: Room, mut out: Vec<World>) {
+        out.push(World { old: false })
+        let w = World { old: true }
+        assert w.crowd.admit("s", "ann", mcp.Interest { tools: true })
+        out.push(w)
+    }
+
+    fn actions(m: Room, s: World, mut out: Vec<Act>) {
+        for a in [Act.Listen, Act.Join, Act.Watch, Act.Unwatch, Act.Take, Act.Leave, Act.Beat, Act.Close] { out.push(a) }
+        for topic in TOPICS { out.push(.Announce { topic }) }
+    }
+
+    fn step(m: Room, s: World, a: Act) -> Option<World> {
+        let w = s.clone()
+        match a {
+            .Listen => {
+                if s.old || s.listened { return .None }
+                if w.crowd.listen("7", mcp.Interest { tools: true, uris: ["a://a"] }) is .Some(stream) {
+                    w.stream = stream
+                    w.listened = true
+                }
+            },
+            .Join => {
+                if !s.old || s.joined == 2 || w.crowd.join("s", "eve") is .Some(_) { return .None }
+                let .Some(stream) = w.crowd.join("s", "ann") else { return .None }
+                w.stream = stream
+                w.joined += 1
+            },
+            .Watch => {
+                if !s.old || !w.crowd.watch("s", "ann", "a://a", true) { return .None }
+                w.watching = true
+            },
+            .Unwatch => {
+                if !s.old || !w.crowd.watch("s", "ann", "a://a", false) { return .None }
+                w.watching = false
+                w.owed = [ o for o in w.owed if !(o is .A) ]
+            },
+            .Announce { topic } => {
+                if m.bug is .ForgetsWhileAway && s.old && s.stream == 0 { () } else { let _ = w.crowd.announce(change_of(topic)) }
+                if w.wants(topic) && !w.finished && (s.old || s.stream > 0) && !w.owed.contains(topic) {
+                    w.owed.push(topic)
+                    w.owed.sort()
+                }
+            },
+            .Take => {
+                let .Some(taken) = w.crowd.take(s.stream, 1) else { return .None }
+                if m.bug is .TalksFirst && !s.greeted { taken.text = "event: message\ndata: {}\n\n" }
+                if m.bug is .TellsAll && s.greeted { taken.text.push(mark_of(.B)) }
+                if m.bug is .HearsOnce && taken.text.contains(mark_of(.Tools)) { let _ = w.crowd.take(s.stream, 10_000) }
+                w.read(taken)
+            },
+            .Leave => {
+                if s.stream == 0 { return .None }
+                w.crowd.leave(s.stream)
+                w.stream = 0
+                if !s.old {
+                    w.finished = true
+                    w.owed = []
+                }
+            },
+            .Beat => { let _ = w.crowd.beat() },
+            .Close => w.crowd.close(),
+        }
+        if w == s { .None } else { .Some(w) }
+    }
+
+    fn check(m: Room, s: World, mut out: Vec<verify.FailureId>) {
+        if s.early { out.push(verify.FailureId.invariant("acknowledges_first", .Custom("order"))) }
+        if s.uninvited { out.push(verify.FailureId.invariant("tells_only_what_was_asked", .Custom("interest"))) }
+        if s.lost { out.push(verify.FailureId.invariant("no_change_is_lost", .Custom("delivery"))) }
+        if s.unfinished { out.push(verify.FailureId.invariant("says_when_it_ends", .Custom("order"))) }
+        if !s.old && s.finished && s.crowd.len() > 0 { out.push(verify.FailureId.invariant("keeps_nothing", .Custom("memory"))) }
+    }
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> { verify.spec<Room, World, Act>(Room { bug }).try_explore(.{ name: "crowd" }).verdict }
+
+test "a listener is told every change it asked for, after the acknowledgement, and nothing else" { explored(.None).assert_proved() }
+
+test "a crowd that talks first, forgets, tells all or drops a change is caught" {
+    for bug in [Bug.TalksFirst, Bug.ForgetsWhileAway, Bug.TellsAll, Bug.HearsOnce] { assert explored(bug) is .Violated { .. } }
+}
+
+test "a full crowd lets the idle go first and never a reader" {
+    let c = mcp.Crowd.of(2)
+    assert c.admit("s1", "ann", mcp.Interest {}) && c.admit("s2", "ann", mcp.Interest {})
+    assert c.knows("s1", "ann") && !c.knows("s1", "bob")
+    assert c.listen("1", mcp.Interest {}) is .Some(_)
+    assert c.knows("s1", "ann") && !c.knows("s2", "ann")
+    assert c.join("s1", "ann") is .Some(_)
+    assert c.listen("2", mcp.Interest {}) is .None && !c.admit("s3", "ann", mcp.Interest {})
+}
+
+test "one session watches a bounded number of addresses" {
+    let c = mcp.Crowd.of(1)
+    assert c.admit("s", "", mcp.Interest {})
+    let long = "x".repeat(4_000)
+    for i in 0..4 { assert c.watch("s", "", "$i$long", true) }
+    assert !c.watch("s", "", "5$long", true) && c.watch("s", "", "0$long", true)
+    assert c.watch("s", "", "0$long", false) && c.watch("s", "", "5$long", true)
+}

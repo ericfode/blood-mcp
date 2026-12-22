@@ -113,6 +113,16 @@ pub fn Board.leave(mut b: Board, id: u64) {
     b.flights[at].sent = 0
 }
 
+pub fn Board.beat(mut b: Board) -> bool {
+    let streams = false
+    for at in 0..b.flights.len() {
+        if !(b.flights[at].stage is .Running) || b.flights[at].gone { continue }
+        if b.flights[at].out.len() == 0 { b.flights[at].out.push(BEAT) }
+        streams = true
+    }
+    streams
+}
+
 pub fn Board.close(mut b: Board) { b.closing = true }
 
 pub fn Board.stopped(b: Board, id: u64) -> bool {
