@@ -102,3 +102,21 @@ test "an older server gets its session back, and only it hears that a request wa
         assert new.give_up(asked) is .None
     }
 }
+
+test "a standing request asks a newer server for its wants, and an older one with its session and last event" {
+    provide { Desk, mcp.Resources.None, mcp.Prompts.None } {
+        let c = ready()
+        let letter = c.stand(mcp.Interest { tools: true, uris: ["a://a"] })?
+        assert letter.method == "subscriptions/listen" && letter.id > 0
+        assert letter.params.contains(r#""notifications":{"toolsListChanged":true,"resourceSubscriptions":["a://a"]}"#)
+    }
+    let c = mcp_client.Client.new("c", "1")
+    assert (try c.stand(mcp.Interest {})).is_err()
+    let _ = c.connect()
+    let _ = c.settle(404, "", .Nothing)
+    let _ = c.settle(200, "s1", .Result(r#"{"protocolVersion":"2025-11-25"}"#))
+    let _ = c.settle(202, "", .Nothing)
+    let first = c.stand(mcp.Interest { tools: true })?
+    assert first.body == "" && sent(first, "Mcp-Session-Id") == .Some("s1") && sent(first, "Last-Event-ID") is .None
+    assert sent(c.resume("e7"), "Last-Event-ID") == .Some("e7")
+}

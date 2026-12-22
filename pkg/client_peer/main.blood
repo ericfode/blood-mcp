@@ -29,7 +29,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn visit(url: str, scenario: str, context: str) needs { http.Client, mcp_client_http.Listener, std.sys.Stdio } fails { mcp_client_http.Lost } {
+priv fn visit(url: str, scenario: str, context: str) needs { http.Client, mcp_client_http.Listener, std.sys.Stdio, std.tasks.Tasks } fails { mcp_client_http.Lost } {
     let remote = client_at(url)
     remote.connect()?
     let catalog = remote.tools()?
@@ -56,6 +56,29 @@ priv fn visit(url: str, scenario: str, context: str) needs { http.Client, mcp_cl
             show(remote.call_tool("place", "{}")?)
         },
         "one-place" => show(remote.call_tool("place", r#"{"zone":"ä"}"#)?),
+        "elicitation-sep1034-client-defaults" => {
+            let standing = remote.stand(mcp.Interest {})?
+            let shown: Result<mcp_client.Outcome, mcp_client_http.Lost> = scope {
+                let task = fork { follow(standing) }
+                pause(300)
+                let outcome: Result<mcp_client.Outcome, mcp_client_http.Lost> = try remote.call_tool("test_client_elicitation_defaults", "{}")
+                task.cancel()
+                outcome
+            }
+            show((move shown)?)
+        },
+        "changes" => {
+            let standing = remote.stand(mcp.Interest { tools: true, uris: ["test://static-text"] })?
+            scope {
+                let task = fork { follow(standing) }
+                pause(300)
+                for name in ["test_trigger_prompt_change", "change_static_text", "test_trigger_tool_change", "stop_server"] {
+                    if (try remote.call_tool(name, "{}")) is .Err(why) { std.sys.Stdio.eprintln(described(why)) }
+                }
+                std.tasks.Task.join_ok<()>(move task)
+            }
+            return
+        },
         "json-schema-ref-no-deref" => (),
         "against-this-server" => {
             show(remote.call_tool("test_tool_with_progress", "{}")?)
@@ -65,6 +88,17 @@ priv fn visit(url: str, scenario: str, context: str) needs { http.Client, mcp_cl
         _ => for tool in catalog.tools { if tool.name != "test_mrtr_unrelated" { show(remote.call_tool(tool.name, "{}")?) } },
     }
     remote.close()
+}
+
+priv fn follow(standing: mcp_client_http.Standing) needs { http.Client, mcp_client_http.Listener, std.sys.Stdio } {
+    let ended: Result<(), mcp_client_http.Lost> = try standing.follow()
+    std.sys.Stdio.eprintln(match ended { .Ok(_) => "the stream ended", .Err(why) => described(why) })
+}
+
+priv fn pause(ms: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move never)
 }
 
 priv fn planned(context: str) -> Vec<(str, str)> {

@@ -114,6 +114,17 @@ priv fn add(url: str) -> str needs { http.Client } fails { mcp_client_http.Lost 
 
 Provide `http.Client.Bearer` around it for a token. `Lost.Unauthorized` holds the server's challenge. The timeouts are `Remote.timeout`: a call may take any time, but not stay silent for more than 60 seconds. One `Remote` makes one call at a time.
 
-Not here yet: the client does not read a standing stream, neither for changes nor for an older server that asks its client something outside a call. A cut stream is not resumed.
+To hear of changes, fork a task that follows a standing stream and stop it with `task.cancel()`:
 
-`bash gate.sh` runs the tests, the protocol models, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` and `conformance_client.txt` from the official MCP conformance suite, the client against servers that lose a session or cut a stream, the official client on standing streams, and a page against the host library of `@modelcontextprotocol/ext-apps`.
+```blood
+priv fn follow(standing: mcp_client_http.Standing) -> bool needs { http.Client, mcp_client_http.Listener } {
+    let ended: Result<(), mcp_client_http.Lost> = try standing.follow()
+    ended.is_ok()
+}
+```
+
+`remote.stand(mcp.Interest { tools: true, uris: ["note://a"] })` makes the `Standing`, and the `Listener` hears each change. `follow` returns when the server ends the stream; after `Lost.Cut`, read your lists again, because changes may have passed. An older server may also ask its client something on this stream. When an older server's stream is torn, the client returns to it and does not ask twice.
+
+Not here yet: this library's server does not resume a cut stream.
+
+`bash gate.sh` runs the tests, the protocol models, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` and `conformance_client.txt` from the official MCP conformance suite, the client against servers that lose a session or tear a stream, the official client on standing streams, and a page against the host library of `@modelcontextprotocol/ext-apps`.

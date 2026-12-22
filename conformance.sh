@@ -63,4 +63,17 @@ for _ in $(seq 100); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$server" 2>/dev/null; then echo "FAIL the server does not stop"; exit 1; fi
 wait "$server" || { echo "FAIL the server stopped with an error"; exit 1; }
 server=""
+"$work/server" "$port" 2>>"$work/server.txt" &
+server=$!
+sleep 0.3
+MCP_CONFORMANCE_SCENARIO=changes "$work/client" "http://localhost:$port/mcp" 2>"$work/changes.txt" || true
+wait "$server"
+server=""
+diff "$work/changes.txt" - <<'EOF' || { echo "FAIL the client does not follow the server's changes"; exit 1; }
+note notifications/subscriptions/acknowledged
+note notifications/resources/updated
+note notifications/tools/list_changed
+the stream ended
+EOF
+echo "ok   the client follows the server's changes until it stops"
 echo "ok   the server stops cleanly while a tool runs"
