@@ -1,0 +1,37 @@
+namespace page_peer
+
+pub fn main() fails { std.sys.IoError, mcp_page.Refusal } {
+    provide { std.sys.SystemStdio } {
+        let view = mcp_page.View.open("peer", "1")
+        let pending = std.bytes.Bytes.new()
+        send(mut view)?
+        while !(view.phase() is .Closed) && std.sys.Stdio.read_in(mut pending)? > 0 {
+            let text = std.bytes.to_str(pending) ?? ""
+            let lines = text.split("\n")
+            pending.clear()
+            pending.push_str(lines[lines.len() - 1])
+            for i in 0..lines.len() - 1 {
+                for event in view.receive(lines[i]) { react(mut view, event)? }
+                send(mut view)?
+            }
+        }
+    }
+}
+
+priv fn react(mut view: mcp_page.View, event: mcp_page.Event) fails { mcp_page.Refusal } {
+    match event {
+        .Input { arguments } => { let _ = view.call_tool("echo", arguments)? },
+        .Answered { id, result } if id == 1 => { let _ = view.say("echo gave $result")? },
+        .Answered { .. } => {
+            let _ = view.read_resource("note://a")?
+            let _ = view.request_mode(.Fullscreen)?
+            view.resized(320, 200)?
+        },
+        .Closing { .. } => { let _ = view.closed() },
+        _ => (),
+    }
+}
+
+priv fn send(mut view: mcp_page.View) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for message in view.to_send() { std.sys.Stdio.write_out("$message\n")? }
+}

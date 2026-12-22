@@ -1,0 +1,54 @@
+namespace mcp_page.view_tests
+
+priv const WELCOME: str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2026-01-26","hostInfo":{"name":"h","version":"1"},"hostCapabilities":{"serverTools":{},"message":{"text":{}}},"hostContext":{"theme":"dark"}}}"#
+
+priv fn ready() -> mcp_page.View {
+    let v = mcp_page.View.open("board", "1")
+    let _ = v.receive(WELCOME)
+    let _ = v.to_send()
+    v
+}
+
+test "a page introduces itself and then says it is ready" {
+    let v = mcp_page.View.open("board", "1")
+    assert v.to_send() == [r#"{"jsonrpc":"2.0","id":0,"method":"ui/initialize","params":{"appInfo":{"name":"board","version":"1"},"appCapabilities":{},"protocolVersion":"2026-01-26"}}"#]
+    assert v.receive(WELCOME) == [mcp_page.Event.Opened { host: r#"{"serverTools":{},"message":{"text":{}}}"#, context: r#"{"theme":"dark"}"# }]
+    assert v.to_send() == [r#"{"jsonrpc":"2.0","method":"ui/notifications/initialized","params":{}}"#]
+    assert v.to_send().len() == 0
+}
+
+test "a tool call comes back under its own number" {
+    let v = ready()
+    let a = v.call_tool("refresh", r#"{"hours":1}"#)?
+    let b = v.call_tool("refresh", "{}")?
+    assert v.to_send()[0] == r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"refresh","arguments":{"hours":1}}}"#
+    assert v.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"content":[]}}"#) == [mcp_page.Event.Answered { id: b, result: r#"{"content":[]}"# }]
+    assert v.receive(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}"#) == [mcp_page.Event.Failed { id: a, code: -32000, message: "no" }]
+    assert v.unanswered() == 0
+}
+
+test "the host tells what the tool was given and what it made" {
+    let v = ready()
+    assert v.receive(r#"{"jsonrpc":"2.0","method":"ui/notifications/tool-input","params":{"arguments":{"a":1}}}"#) == [mcp_page.Event.Input { arguments: r#"{"a":1}"# }]
+    assert v.receive(r#"{"jsonrpc":"2.0","method":"ui/notifications/tool-result","params":{"content":[]}}"#) == [mcp_page.Event.Output { result: r#"{"content":[]}"# }]
+    assert v.receive(r#"{"jsonrpc":"2.0","method":"ui/notifications/tool-cancelled","params":{"reason":"stop"}}"#) == [mcp_page.Event.Cancelled { reason: "stop" }]
+    assert v.receive(r#"{"jsonrpc":"2.0","method":"other","params":{}}"#).len() == 0
+    assert v.receive("not json").len() == 0
+}
+
+test "a page asks only for what the host offers" {
+    let v = ready()
+    assert (try v.open_link("https://a.example")) is .Err(.NotOffered)
+    assert (try v.say("hello")).is_ok()
+    let early = mcp_page.View.open("board", "1")
+    assert (try early.call_tool("refresh", "{}")) is .Err(.NotOpen)
+}
+
+test "an unknown request is refused and a ping is answered" {
+    let v = ready()
+    let _ = v.receive(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#)
+    let _ = v.receive(r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#)
+    let out = v.to_send()
+    assert out[0] == r#"{"jsonrpc":"2.0","id":"p","result":{}}"#
+    assert out[1].contains("-32601")
+}

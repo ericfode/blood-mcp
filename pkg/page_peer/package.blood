@@ -1,0 +1,7 @@
+Package {
+    name: "page_peer"
+    version: "0.1.0"
+    entry: "page_peer.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "mcp_page", caps: [] }]
+}

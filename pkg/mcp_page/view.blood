@@ -1,0 +1,260 @@
+namespace mcp_page
+
+pub const PROTOCOL: str = "2026-01-26"
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Phase { Opening, Ready, Closing, Closed, Refused }
+
+@derive(Eq, Ord, Hash)
+pub struct View {
+    phase: Phase = .Opening
+    next: u64 = 1
+    waiting: Vec<u64> = []
+    closing: str = ""
+    outbox: Vec<str> = []
+    host: str = "{}"
+}
+
+@derive(Eq, Ord, Hash)
+pub enum Event {
+    Opened { host: str, context: str }
+    Refused { why: str }
+    Drafted { arguments: str }
+    Input { arguments: str }
+    Output { result: str }
+    Cancelled { reason: str }
+    Changed { context: str }
+    Answered { id: u64, result: str }
+    Failed { id: u64, code: i64, message: str }
+    Closing { reason: str }
+}
+
+@derive(Copy, Eq)
+pub enum Refusal { NotOpen, NotOffered }
+
+@derive(Copy, Eq)
+pub enum Mode { Inline, Fullscreen, Picture }
+
+priv const OPEN_ID: u64 = 0
+priv const GONE: i64 = -32000
+
+pub fn View.open(name: str, version: str) -> View {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("appInfo")
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("version", version)
+    w.end_object()
+    w.key("appCapabilities")
+    w.begin_object()
+    w.end_object()
+    w.field_str("protocolVersion", PROTOCOL)
+    w.end_object()
+    View { outbox: [request(OPEN_ID, "ui/initialize", w.finish())] }
+}
+
+pub fn View.phase(v: View) -> Phase { v.phase }
+
+pub fn View.unanswered(v: View) -> u64 { v.waiting.len() }
+
+pub fn View.to_send(mut v: View) -> Vec<str> { std.mem.replace<Vec<str>>(mut v.outbox, []) }
+
+pub fn View.receive(mut v: View, message: str) -> Vec<Event> {
+    if v.phase is .Closed || v.phase is .Refused { return [] }
+    let parsed: Result<jsonrpc.Message, jsonrpc.Error> = try jsonrpc.parse_message(message)
+    match parsed {
+        .Err(_) => [],
+        .Ok(.Response { response }) => v.settle(response),
+        .Ok(.Notification { notification }) => v.hear(notification.method, notification.params ?? "{}"),
+        .Ok(.Request { request }) => v.answer(request),
+    }
+}
+
+pub fn View.call_tool(mut v: View, name: str, arguments: str) -> u64 fails { Refusal } {
+    v.needs("serverTools")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    put(mut w, "arguments", arguments)
+    w.end_object()
+    v.ask("tools/call", w.finish())
+}
+
+pub fn View.read_resource(mut v: View, uri: str) -> u64 fails { Refusal } {
+    v.needs("serverResources")?
+    v.ask("resources/read", one("uri", uri))
+}
+
+pub fn View.open_link(mut v: View, url: str) -> u64 fails { Refusal } {
+    v.needs("openLinks")?
+    v.ask("ui/open-link", one("url", url))
+}
+
+pub fn View.say(mut v: View, text: str) -> u64 fails { Refusal } {
+    v.needs("message")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", "user")
+    put_text_content(mut w, text)
+    w.end_object()
+    v.ask("ui/message", w.finish())
+}
+
+pub fn View.tell_model(mut v: View, text: str) -> u64 fails { Refusal } {
+    v.needs("updateModelContext")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_text_content(mut w, text)
+    w.end_object()
+    v.ask("ui/update-model-context", w.finish())
+}
+
+pub fn View.request_mode(mut v: View, mode: Mode) -> u64 fails { Refusal } {
+    if !(v.phase is .Ready) { fail Refusal.NotOpen }
+    v.ask("ui/request-display-mode", one("mode", match mode { .Inline => "inline", .Fullscreen => "fullscreen", .Picture => "pip" }))
+}
+
+pub fn View.resized(mut v: View, width: u64, height: u64) fails { Refusal } {
+    if !(v.phase is .Ready) { fail Refusal.NotOpen }
+    v.outbox.push(notice("ui/notifications/size-changed", "{\"width\":$width,\"height\":$height}"))
+}
+
+pub fn View.give_up(mut v: View, id: u64) -> bool {
+    if !v.forget(id) { return false }
+    v.outbox.push(notice("notifications/cancelled", "{\"requestId\":$id}"))
+    true
+}
+
+pub fn View.closed(mut v: View) -> bool {
+    if !(v.phase is .Closing) { return false }
+    v.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${v.closing},\"result\":{}}")
+    v.phase = .Closed
+    true
+}
+
+priv fn View.settle(mut v: View, r: jsonrpc.Response) -> Vec<Event> {
+    let .Some(raw) = r.id.as_i64() else { return [] }
+    if raw < 0 { return [] }
+    let id = raw.to_u64()
+    if id == OPEN_ID {
+        if !(v.phase is .Opening) { return [] }
+        return v.opened(r)
+    }
+    if !v.forget(id) { return [] }
+    match r.outcome {
+        .Result(result) => [.Answered { id, result: result.clone() }],
+        .Error(error) => [.Failed { id, code: error.code.to_i64(), message: error.message.clone() }],
+    }
+}
+
+priv fn View.forget(mut v: View, id: u64) -> bool {
+    let left = [ w for w in v.waiting if w != id ]
+    let known = left.len() < v.waiting.len()
+    v.waiting = left
+    known
+}
+
+priv fn View.opened(mut v: View, r: jsonrpc.Response) -> Vec<Event> {
+    match r.outcome {
+        .Error(error) => {
+            v.phase = .Refused
+            [.Refused(error.message.clone())]
+        },
+        .Result(result) => {
+            v.phase = .Ready
+            v.host = object_in(result, "hostCapabilities")
+            v.outbox.push(notice("ui/notifications/initialized", "{}"))
+            [.Opened { host: v.host.clone(), context: object_in(result, "hostContext") }]
+        },
+    }
+}
+
+priv fn View.hear(mut v: View, method: str, params: str) -> Vec<Event> {
+    if !(v.phase is .Ready) { return [] }
+    match method {
+        "ui/notifications/tool-input-partial" => [.Drafted(object_in(params, "arguments"))],
+        "ui/notifications/tool-input" => [.Input(object_in(params, "arguments"))],
+        "ui/notifications/tool-result" => [.Output(params.clone())],
+        "ui/notifications/tool-cancelled" => [.Cancelled(text_in(params, "reason") ?? "")],
+        "ui/notifications/host-context-changed" => [.Changed(params.clone())],
+        _ => [],
+    }
+}
+
+priv fn View.answer(mut v: View, r: jsonrpc.Request) -> Vec<Event> {
+    let id = id_json(r.id)
+    if r.method == "ping" {
+        v.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}")
+        return []
+    }
+    if r.method != "ui/resource-teardown" || !(v.phase is .Ready) {
+        let out = std.bytes.Bytes.new()
+        jsonrpc.encode_error_into(r.id, jsonrpc.RpcError.method_not_found_name(r.method), mut out)
+        v.outbox.push(std.bytes.to_str(out) ?? "")
+        return []
+    }
+    let events: Vec<Event> = []
+    for lost in std.mem.replace<Vec<u64>>(mut v.waiting, []) { events.push(.Failed { id: lost, code: GONE, message: "The page is closing" }) }
+    events.push(.Closing(text_in(r.params ?? "{}", "reason") ?? ""))
+    v.closing = id
+    v.phase = .Closing
+    events
+}
+
+priv fn View.needs(v: View, capability: str) fails { Refusal } {
+    if !(v.phase is .Ready) { fail Refusal.NotOpen }
+    let has = try { std.json.Cursor.new(v.host).opt_field(capability)? is .Some(_) } catch { std.json.Bad { .. } => false }
+    if !has { fail Refusal.NotOffered }
+}
+
+priv fn View.ask(mut v: View, method: str, params: str) -> u64 {
+    let id = v.next
+    v.next += 1
+    v.waiting.push(id)
+    v.outbox.push(request(id, method, params))
+    id
+}
+
+priv fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }
+
+priv fn notice(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}" }
+
+priv fn one(name: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(name, text)
+    w.end_object()
+    w.finish()
+}
+
+priv fn put_text_content(mut w: std.json.Writer, text: str) {
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+}
+
+priv fn put(mut w: std.json.Writer, name: str, json: str) {
+    try { w.field_raw(name, json)? } catch { std.json.Bad { .. } => w.field_null(name) }
+}
+
+priv fn id_json(id: jsonrpc.Id) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(id, mut out)
+    std.bytes.to_str(out) ?? "null"
+}
+
+priv fn object_in(json: str, name: str) -> str {
+    try {
+        let .Some(c) = std.json.Cursor.new(json).opt_field(name)? else { return "{}" }
+        std.bytes.to_str(c.raw()?) ?? "{}"
+    } catch { std.json.Bad { .. } => "{}" }
+}
+
+priv fn text_in(json: str, name: str) -> Option<str> {
+    try { std.json.Cursor.new(json).opt_str(name)? } catch { std.json.Bad { .. } => .None }
+}

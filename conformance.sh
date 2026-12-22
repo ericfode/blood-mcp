@@ -10,6 +10,7 @@ server=""
 trap '[ -z "$server" ] || kill "$server"; rm -rf "$work"' EXIT
 
 blood build conformance.main -o "$work/server"
+blood build page_peer.main -o "$work/page"
 "$work/server" "$port" &
 server=$!
 for _ in $(seq 50); do
@@ -17,7 +18,9 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 
-(cd "$work" && npm init -y >/dev/null && npm install --silent @modelcontextprotocol/conformance@0.2.0)
+(cd "$work" && npm init -y >/dev/null && npm install --silent @modelcontextprotocol/conformance@0.2.0 @modelcontextprotocol/ext-apps@2.2.0)
+cp page_host.mjs "$work"
+node "$work/page_host.mjs" "$work/page"
 
 run() {
   local out="$work/$1-$2.txt"
