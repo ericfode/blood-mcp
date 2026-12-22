@@ -1,0 +1,168 @@
+namespace mcp
+
+@derive(Copy)
+priv struct Calls {
+    priv open: std.meta.Def
+    priv property: std.meta.Def
+    priv any: std.meta.Def
+    priv close: std.meta.Def
+    priv choice: std.meta.Def
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_schema(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn plan_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.type_args.len() > 0 || info.generic_path.len() > 0 {
+        fail refuse("", "`mcp.Schema` does not support generic types")
+    }
+    let calls = Calls {
+        open: std.meta.declared_use(s, "mcp.internal.open_object")?,
+        property: std.meta.declared_use(s, "mcp.internal.property")?,
+        any: std.meta.declared_use(s, "mcp.internal.any_property")?,
+        close: std.meta.declared_use(s, "mcp.internal.close_object")?,
+        choice: std.meta.declared_use(s, "mcp.internal.choice")?,
+    }
+    let b = std.meta.builder(s)
+    let own = std.meta.def_attrs(s, s.target)
+    let about = described(own, info.doc)?
+    let body = match info.shape {
+        .Struct { linear: false, fields } => object_body(s, mut b, fields, calls, about, std.meta.attr_bool(own, "closed")?)?,
+        .Enum { linear: false, variants } => choice_body(mut b, variants, calls, about)?,
+        _ => fail refuse("", "`mcp.Schema` describes a struct or an enum without payloads"),
+    }
+    std.meta.emit(b, [std.meta.ImplFn { name: "write_schema", overflow: .Default, body }])
+}
+
+priv fn object_body(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std.meta.Field>, calls: Calls, about: str, closed: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let w = std.meta.param(mut b, 0)
+    let notes = std.meta.param(mut b, 1)
+    let stmts: Vec<std.meta.Expr> = [std.meta.fn_call(mut b, calls.open, [std.meta.inout_arg(w)])]
+    let required: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let headers: Set<str> = Set.new()
+    for f in fields {
+        let name = std.meta.attr_str(f.attrs, "rename", f.name)?
+        if !seen.insert(name.clone()) { fail refuse(f.name, "two fields are named `${name}`") }
+        let name_lit = std.meta.str_lit(mut b, name)
+        let doc_lit = std.meta.str_lit(mut b, described(f.attrs, f.doc)?)
+        let optional = is_option(s, f.ty)
+        if !optional && f.default is .Required { required.push(name.clone()) }
+        if std.meta.attr_bool(f.attrs, "any")? {
+            stmts.push(std.meta.fn_call(mut b, calls.any, [std.meta.inout_arg(w), std.meta.read_arg(name_lit), std.meta.read_arg(doc_lit)]))
+            continue
+        }
+        let header = std.meta.attr_str(f.attrs, "header", "")?
+        if std.meta.has_attr(f.attrs, "header")? {
+            if !is_token(header) { fail refuse(f.name, "`header` must be a header name") }
+            if !carries_header(s, f.ty) { fail refuse(f.name, "`header` needs a text, whole number or bool field") }
+            if !headers.insert(std.text.lower(header)) { fail refuse(f.name, "two fields use the header `${header}`") }
+        }
+        let header_lit = std.meta.str_lit(mut b, header)
+        let default_lit = std.meta.str_lit(mut b, default_json(f.default))
+        let low_lit = std.meta.str_lit(mut b, limit_text(f.attrs, "minimum")?)
+        let high_lit = std.meta.str_lit(mut b, limit_text(f.attrs, "maximum")?)
+        stmts.push(std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: calls.property,
+            type_args: [f.ty],
+            has_member: false,
+            member: "",
+            args: [
+                std.meta.inout_arg(w),
+                std.meta.read_arg(notes),
+                std.meta.read_arg(name_lit),
+                std.meta.read_arg(doc_lit),
+                std.meta.read_arg(header_lit),
+                std.meta.read_arg(default_lit),
+                std.meta.read_arg(low_lit),
+                std.meta.read_arg(high_lit),
+            ],
+        }))
+    }
+    let about_lit = std.meta.str_lit(mut b, about)
+    let required_lit = std.meta.str_lit(mut b, if required.len() == 0 { "" } else { std.json.encode<Vec<str>>(required) })
+    let closed_lit = std.meta.bool_lit(mut b, closed)
+    stmts.push(std.meta.fn_call(mut b, calls.close, [
+        std.meta.inout_arg(w),
+        std.meta.read_arg(notes),
+        std.meta.read_arg(about_lit),
+        std.meta.read_arg(required_lit),
+        std.meta.read_arg(closed_lit),
+    ]))
+    std.meta.block_stmts(mut b, stmts)
+}
+
+priv fn choice_body(mut b: std.meta.Builder, variants: Vec<std.meta.Variant>, calls: Calls, about: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let names: Vec<str> = []
+    for v in variants {
+        if v.fields.len() > 0 { fail refuse(v.name, "`mcp.Schema` describes only enums without payloads") }
+        names.push(std.meta.attr_str(v.attrs, "rename", v.name)?)
+    }
+    let w = std.meta.param(mut b, 0)
+    let notes = std.meta.param(mut b, 1)
+    let about_lit = std.meta.str_lit(mut b, about)
+    let names_lit = std.meta.str_lit(mut b, std.json.encode<Vec<str>>(names))
+    std.meta.fn_call(mut b, calls.choice, [std.meta.inout_arg(w), std.meta.read_arg(notes), std.meta.read_arg(about_lit), std.meta.read_arg(names_lit)])
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn described(attrs: Vec<std.meta.AttrArg>, doc: str) -> str fails { std.meta.Refused } {
+    std.meta.attr_str(attrs, "description", doc.trim())?
+}
+
+priv fn limit_text(attrs: Vec<std.meta.AttrArg>, key: str) -> str fails { std.meta.Refused } {
+    if std.meta.has_attr(attrs, key)? { "${std.meta.attr_int(attrs, key, 0)?}" } else { "" }
+}
+
+priv fn is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, .. } => std.meta.def_info(s, def).path == "std.Option",
+        _ => false,
+    }
+}
+
+priv fn carries_header(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Str => true,
+        .Bool => true,
+        .Scalar { kind } => !(kind is .F16 | .F32 | .F64),
+        .Named { def, args } => std.meta.def_info(s, def).path == "std.Option" && args.len() == 1 && carries_header(s, args[0]),
+        _ => false,
+    }
+}
+
+priv fn default_json(d: std.meta.Default) -> str {
+    match d {
+        .Literal { value } => match value {
+            .Bool { value: v } => if v { "true" } else { "false" },
+            .Str { value: v } => std.json.encode<str>(v),
+            .U8 { value: v } => "$v",
+            .U16 { value: v } => "$v",
+            .U32 { value: v } => "$v",
+            .U64 { value: v } => "$v",
+            .I8 { value: v } => "$v",
+            .I16 { value: v } => "$v",
+            .I32 { value: v } => "$v",
+            .I64 { value: v } => "$v",
+            .Int { high: 0, low } => "$low",
+            .Int { high: -1, low } => "-${std.u64.wrapping_sub(0, low)}",
+            .Float { bits } => std.json.encode<f64>(std.f64.from_bits(bits)),
+            .F64 { bits } => std.json.encode<f64>(std.f64.from_bits(bits)),
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+priv fn is_token(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && !"!#$%&'*+-.^_`|~".contains(std.text.show<str>(text[i..i + 1])) { return false }
+    }
+    true
+}

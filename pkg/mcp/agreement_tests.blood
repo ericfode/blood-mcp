@@ -1,0 +1,94 @@
+namespace mcp.agreement_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, IgnoresHeaders }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Word { Missing, Old, New, Odd }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Pick { Missing, Read, Erase }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct Sent {
+    pub header_version: Word
+    pub body_version: Word
+    pub header_tool: Pick
+    pub body_tool: Pick
+    pub ran: Pick
+}
+
+@derive(Copy)
+priv struct Gateway { priv bug: Bug }
+
+priv layer Shelf: mcp.Tools {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> { [mcp.Tool { name: "read" }, mcp.Tool { name: "erase" }] }
+    fn call(call: mcp.Call) -> mcp.Reply { mcp.Reply.text("ran ${call.tool}") }
+}
+
+priv fn Word.text(w: Word) -> Option<str> {
+    match w { .Missing => .None, .Old => .Some("2025-11-25"), .New => .Some("2026-07-28"), .Odd => .Some("2031-01-01") }
+}
+
+priv fn Pick.text(p: Pick) -> Option<str> { match p { .Missing => .None, .Read => .Some("read"), .Erase => .Some("erase") } }
+
+priv fn body_of(s: Sent) -> str {
+    let meta = match s.body_version.text() {
+        .Some(v) => "\"_meta\":{\"${mcp.VERSION_KEY}\":\"$v\",\"${mcp.CAPABILITIES_KEY}\":{}},",
+        .None => "",
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{$meta\"name\":\"${s.body_tool.text() ?? ""}\"}}"
+}
+
+priv fn ran(bug: Bug, s: Sent) -> Pick {
+    let version = if bug is .IgnoresHeaders { s.body_version } else { s.header_version }
+    let named = if bug is .IgnoresHeaders { s.body_tool } else { s.header_tool }
+    let a = provide { Shelf } {
+        mcp.Server { name: "shelf", version: "1" }.receive(mcp.Caller {}, body_of(s), { name =>
+            match name {
+                "MCP-Protocol-Version" => version.text(),
+                "Mcp-Method" => .Some("tools/call"),
+                "Mcp-Name" => named.text(),
+                _ => .None,
+            }
+        })
+    }
+    if a.body.contains("ran read") { .Read } else if a.body.contains("ran erase") { .Erase } else { .Missing }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { Deliver }
+
+impl verify.Named<Act> for Gateway { fn action_name(m: Gateway, a: Act) -> str { "deliver" } }
+
+impl verify.Model<Sent, Act> for Gateway {
+    fn init(m: Gateway, mut out: Vec<Sent>) {
+        for header_version in [Word.Missing, Word.Old, Word.New, Word.Odd] {
+            for body_version in [Word.Missing, Word.Old, Word.New, Word.Odd] {
+                for header_tool in [Pick.Missing, Pick.Read, Pick.Erase] {
+                    for body_tool in [Pick.Missing, Pick.Read, Pick.Erase] {
+                        out.push(Sent { header_version, body_version, header_tool, body_tool, ran: .Missing })
+                    }
+                }
+            }
+        }
+    }
+
+    fn actions(m: Gateway, s: Sent, mut out: Vec<Act>) { if s.ran is .Missing { out.push(.Deliver) } }
+
+    fn step(m: Gateway, s: Sent, a: Act) -> Option<Sent> { .Some(Sent { ran: ran(m.bug, s), ..s }) }
+
+    fn check(m: Gateway, s: Sent, mut out: Vec<verify.FailureId>) {
+        if s.ran is .Missing { return }
+        if s.ran != s.body_tool { out.push(verify.FailureId.invariant("runs_what_was_asked", .Custom("body"))) }
+        if s.header_version is .New && s.ran != s.header_tool { out.push(verify.FailureId.invariant("runs_what_the_header_says", .Custom("name"))) }
+        if s.body_version != s.header_version && !(s.body_version is .Missing) { out.push(verify.FailureId.invariant("one_version", .Custom("version"))) }
+        if s.header_version is .Odd { out.push(verify.FailureId.invariant("known_version", .Custom("version"))) }
+    }
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> { verify.spec<Gateway, Sent, Act>(Gateway { bug }).try_explore(.{ name: "gateway" }).verdict }
+
+test "a tool runs only when the headers a gateway saw name the same tool and version" { explored(.None).assert_proved() }
+
+test "a server that trusts the body alone is caught" { assert explored(.IgnoresHeaders) is .Violated { .. } }

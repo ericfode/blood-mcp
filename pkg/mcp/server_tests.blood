@@ -1,0 +1,172 @@
+namespace mcp
+
+@derive(Copy, std.Json, Schema)
+priv struct Pair { pub a: i64, pub b: i64 }
+
+@derive(Copy, std.Json, Schema)
+priv struct Sum { pub total: i64 }
+
+@derive(std.Json, Schema)
+priv struct Place {
+    @mcp.Schema(header: "Zone")
+    pub zone: str
+}
+
+priv layer Desk: Tools {
+    fn list(_caller: Caller) -> Vec<Tool> {
+        [
+            tool<Pair>("add", "Adds two numbers").returning<Sum>().reads(),
+            tool<Place>("visit", "Goes to a zone"),
+            tool<Pair>("secret", "Needs a scope").requiring("admin"),
+            Tool { name: "asker", client_needs: ["sampling"] },
+        ]
+    }
+    fn call(call: Call) -> Reply {
+        match call.tool {
+            "add" => call.using<Pair> { p => Reply.data<Sum>(Sum { total: p.a + p.b }) },
+            "visit" => call.using<Place> { p => Reply.text("at ${p.zone}") },
+            "secret" => Reply.text("hello ${call.caller.id}"),
+            _ => Reply.unknown(call),
+        }
+    }
+}
+
+priv const MODERN: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+
+priv fn asked(body: str, headers: Vec<(str, str)>, scopes: Vec<str>) -> Answer needs { Tools } {
+    Server { name: "desk", version: "1.0.0" }.receive(Caller { id: "ann", scopes: scopes.clone() }, body, { name => found(headers, name) })
+}
+
+priv fn found(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in headers { if k.eq_ignore_ascii_case(name) { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn body(method: str, params: str) -> str {
+    let fields = if params.len() > 0 { "$MODERN,$params" } else { MODERN.clone() }
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$fields}}"
+}
+
+priv fn modern(method: str, params: str, extra: Vec<(str, str)>) -> Answer needs { Tools } {
+    let headers = extra.clone()
+    headers.push((VERSION_HEADER.clone(), "2026-07-28"))
+    headers.push((METHOD_HEADER.clone(), method.clone()))
+    asked(body(method, params), headers, [])
+}
+
+priv fn visited(zone: str) -> Answer needs { Tools } {
+    modern("tools/call", r#""name":"visit","arguments":{"zone":"Hello"}"#, [("Mcp-Name", "visit"), ("Mcp-Param-Zone", zone.clone())])
+}
+
+priv fn code_of(a: Answer) -> i64 {
+    try { std.json.Cursor.new(a.body).field("error")?.field("code")?.as_i64()? } catch { std.json.Bad { .. } => 0 }
+}
+
+test "a stateless client discovers, lists and calls" {
+    provide { Desk } {
+        let about = modern("server/discover", "", [])
+        assert about.status == 200
+        assert about.body.contains(r#""supportedVersions":["2026-07-28"]"#)
+        assert about.body.contains(r#""capabilities":{"tools":{}}"#)
+        let listed = modern("tools/list", "", [])
+        assert listed.body.contains(r#""name":"add""#)
+        assert !listed.body.contains("secret")
+        let sum = modern("tools/call", r#""name":"add","arguments":{"a":2,"b":3}"#, [("Mcp-Name", "add")])
+        assert sum.status == 200
+        assert sum.body.contains(r#""structuredContent":{"total":5}"#)
+        assert sum.body.contains(r#""id":7"#)
+    }
+}
+
+test "headers must agree with the body" {
+    provide { Desk } {
+        let add = r#""name":"add","arguments":{"a":2,"b":3}"#
+        assert code_of(modern("tools/call", add, [])) == -32020
+        assert code_of(modern("tools/call", add, [("mcp-name", "visit")])) == -32020
+        assert modern("tools/call", add, [("mcp-name", " add ")]).status == 200
+        assert modern("tools/call", add, [("Mcp-Name", "=?base64?YWRk?=")]).status == 200
+        assert code_of(asked(body("tools/list", ""), [("MCP-Protocol-Version", "2026-07-28")], [])) == -32020
+        assert code_of(asked(body("tools/list", ""), [("Mcp-Method", "tools/list")], [])) == -32020
+        assert code_of(asked(body("tools/list", ""), [("MCP-Protocol-Version", "2025-11-25"), ("Mcp-Method", "tools/list")], [])) == -32020
+    }
+}
+
+test "a marked argument travels in its own header" {
+    provide { Desk } {
+        let visit = r#""name":"visit","arguments":{"zone":"Hello"}"#
+        assert visited("Hello").status == 200
+        assert visited("=?base64?SGVsbG8=?=").status == 200
+        assert code_of(visited("=?base64?SGVsbG8?=")) == -32020
+        assert code_of(visited("=?base64?SGVs!!!bG8=?=")) == -32020
+        assert code_of(visited("Bye")) == -32020
+        assert code_of(modern("tools/call", visit, [("Mcp-Name", "visit")])) == -32020
+    }
+}
+
+test "a request without its terms is refused" {
+    provide { Desk } {
+        let headers: Vec<(str, str)> = [("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "server/discover")]
+        let bare = asked(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#, headers, [])
+        assert bare.status == 400 && code_of(bare) == -32602
+        let half = asked(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#, headers, [])
+        assert half.status == 400 && code_of(half) == -32602
+        let odd = asked(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"v9"}}}"#, [("MCP-Protocol-Version", "v9")], [])
+        assert odd.status == 400 && code_of(odd) == -32022
+        assert odd.body.contains(r#""requested":"v9""#)
+    }
+}
+
+test "a removed or unknown method is not found" {
+    provide { Desk } {
+        for method in ["initialize", "ping", "logging/setLevel", "prompts/list", "x/y"] {
+            let a = modern(method, "", [])
+            assert a.status == 404 && code_of(a) == -32601
+        }
+    }
+}
+
+test "a missing client capability stops the call" {
+    provide { Desk } {
+        let a = modern("tools/call", r#""name":"asker""#, [("Mcp-Name", "asker")])
+        assert a.status == 400 && code_of(a) == -32021
+        assert a.body.contains(r#""requiredCapabilities":{"sampling":{}}"#)
+    }
+}
+
+test "a handshake client is served on the same endpoint" {
+    provide { Desk } {
+        let hello = asked(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#, [], [])
+        assert hello.status == 200
+        assert hello.body.contains(r#""protocolVersion":"2025-06-18""#)
+        assert asked(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, [], []).status == 202
+        let call = r#"{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"add","arguments":{"a":1,"b":1}}}"#
+        let sum = asked(call, [("MCP-Protocol-Version", "2025-06-18")], [])
+        assert sum.body.contains(r#""id":"x""#)
+        assert sum.body.contains(r#"{"total":2}"#)
+        assert !sum.body.contains("resultType")
+        let pair = asked("[$call,$call]", [("MCP-Protocol-Version", "2025-03-26")], [])
+        assert pair.status == 200 && pair.body.starts_with("[{")
+        assert asked("[$call]", [("MCP-Protocol-Version", "2025-06-18")], []).status == 400
+        assert asked(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#, [], []).status == 202
+        assert asked("{", [], []).status == 400
+    }
+}
+
+test "arguments that do not fit come back as a tool failure" {
+    provide { Desk } {
+        let a = modern("tools/call", r#""name":"add","arguments":{"a":"two"}"#, [("Mcp-Name", "add")])
+        assert a.status == 200
+        assert a.body.contains(r#""isError":true"#)
+        assert code_of(modern("tools/call", r#""name":"nothing""#, [("Mcp-Name", "nothing")])) == -32602
+    }
+}
+
+test "a scoped tool needs its scope" {
+    provide { Desk } {
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"secret","arguments":{"a":1,"b":1}}}"#
+        let refused = asked(call, [], [])
+        assert refused.status == 403
+        assert refused.challenge.contains("scope=\"admin\"")
+        assert asked(call, [], ["admin"]).body.contains("hello ann")
+    }
+}
