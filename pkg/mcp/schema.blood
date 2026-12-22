@@ -1,0 +1,200 @@
+namespace mcp
+
+pub const MAX_SCHEMA_DEPTH: u64 = 16
+
+pub struct Notes {
+    pub description: str = ""
+    pub header: str = ""
+    pub default_json: str = ""
+    pub minimum: Option<i64> = .None
+    pub maximum: Option<i64> = .None
+    pub output: bool = false
+    pub depth: u64 = 0
+}
+
+pub struct SchemaAttrs {
+    pub description: str = ""
+    pub rename: str = ""
+    pub header: str = ""
+    pub minimum: i64 = 0
+    pub maximum: i64 = 0
+    pub any: bool = false
+    pub closed: bool = false
+}
+
+@deriver(
+    derive_schema,
+    attrs: SchemaAttrs,
+    uses: [mcp.internal.open_object, mcp.internal.property, mcp.internal.any_property, mcp.internal.close_object, mcp.internal.choice],
+)
+pub trait Schema {
+    fn write_schema(mut w: std.json.Writer, notes: Notes)
+}
+
+pub fn input_schema_of<T: Schema>() -> str { written<T>(Notes {}) }
+
+pub fn output_schema_of<T: Schema>() -> str { written<T>(Notes { output: true }) }
+
+priv fn written<T: Schema>(notes: Notes) -> str {
+    let w = std.json.Writer.new()
+    Schema.write_schema<T>(mut w, notes)
+    w.finish()
+}
+
+pub fn Notes.write(n: Notes, mut w: std.json.Writer) {
+    if n.description.len() > 0 { w.field_str("description", n.description) }
+    if n.default_json.len() > 0 { put_raw(mut w, "default", n.default_json) }
+    if n.header.len() > 0 { w.field_str("x-mcp-header", n.header) }
+}
+
+priv fn Notes.inner(n: Notes) -> Notes { Notes { output: n.output, depth: n.depth + 1 } }
+
+priv fn put_raw(mut w: std.json.Writer, name: str, json: str) {
+    try { w.field_raw(name, json)? } catch { std.json.Bad { .. } => w.field_null(name) }
+}
+
+priv fn write_simple(mut w: std.json.Writer, kind: str, notes: Notes) {
+    w.begin_object()
+    w.field_str("type", kind)
+    notes.write(mut w)
+    w.end_object()
+}
+
+priv fn write_integer(mut w: std.json.Writer, lowest: Option<i64>, highest: Option<i64>, notes: Notes) {
+    w.begin_object()
+    w.field_str("type", "integer")
+    w.field_opt<i64>("minimum", tighter(lowest, notes.minimum, true))
+    w.field_opt<i64>("maximum", tighter(highest, notes.maximum, false))
+    notes.write(mut w)
+    w.end_object()
+}
+
+priv fn tighter(natural: Option<i64>, stated: Option<i64>, low: bool) -> Option<i64> {
+    match (natural, stated) {
+        (.Some(a), .Some(b)) => .Some(if low == (a > b) { a } else { b }),
+        (.Some(a), .None) => .Some(a),
+        (.None, other) => other,
+    }
+}
+
+impl Schema for str { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_simple(mut w, "string", notes) } }
+impl Schema for bool { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_simple(mut w, "boolean", notes) } }
+impl Schema for f64 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_simple(mut w, "number", notes) } }
+impl Schema for f32 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_simple(mut w, "number", notes) } }
+impl Schema for u64 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .Some(0), .None, notes) } }
+impl Schema for u32 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .Some(0), .Some(4_294_967_295), notes) } }
+impl Schema for u16 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .Some(0), .Some(65_535), notes) } }
+impl Schema for u8 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .Some(0), .Some(255), notes) } }
+impl Schema for i64 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .None, .None, notes) } }
+impl Schema for i32 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .Some(-2_147_483_648), .Some(2_147_483_647), notes) } }
+impl Schema for i16 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .Some(-32_768), .Some(32_767), notes) } }
+impl Schema for i8 { fn write_schema(mut w: std.json.Writer, notes: Notes) { write_integer(mut w, .Some(-128), .Some(127), notes) } }
+
+impl Schema for std.json.Value {
+    fn write_schema(mut w: std.json.Writer, notes: Notes) { write_any(mut w, notes) }
+}
+
+priv fn write_any(mut w: std.json.Writer, notes: Notes) {
+    w.begin_object()
+    notes.write(mut w)
+    w.end_object()
+}
+
+impl<T: Schema> Schema for Vec<T> {
+    fn write_schema(mut w: std.json.Writer, notes: Notes) {
+        w.begin_object()
+        w.field_str("type", "array")
+        w.key("items")
+        nested<T>(mut w, notes)
+        notes.write(mut w)
+        w.end_object()
+    }
+}
+
+impl<T: Schema> Schema for Map<str, T> {
+    fn write_schema(mut w: std.json.Writer, notes: Notes) {
+        w.begin_object()
+        w.field_str("type", "object")
+        w.key("additionalProperties")
+        nested<T>(mut w, notes)
+        notes.write(mut w)
+        w.end_object()
+    }
+}
+
+impl<T: Schema> Schema for Option<T> {
+    fn write_schema(mut w: std.json.Writer, notes: Notes) {
+        if !notes.output {
+            Schema.write_schema<T>(mut w, notes)
+            return
+        }
+        w.begin_object()
+        w.key("anyOf")
+        w.begin_array()
+        nested<T>(mut w, notes)
+        write_simple(mut w, "null", Notes {})
+        w.end_array()
+        notes.write(mut w)
+        w.end_object()
+    }
+}
+
+priv fn nested<T: Schema>(mut w: std.json.Writer, outer: Notes) {
+    if outer.depth >= MAX_SCHEMA_DEPTH {
+        write_any(mut w, Notes {})
+    } else {
+        Schema.write_schema<T>(mut w, outer.inner())
+    }
+}
+
+pub fn mcp.internal.open_object(mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+}
+
+pub fn mcp.internal.property<T: Schema>(mut w: std.json.Writer, outer: Notes, name: str, description: str, header: str, default_json: str, lowest: str, highest: str) {
+    w.key(name)
+    if outer.depth >= MAX_SCHEMA_DEPTH {
+        write_any(mut w, Notes { description: description.clone() })
+        return
+    }
+    Schema.write_schema<T>(mut w, Notes {
+        description: description.clone(),
+        header: header.clone(),
+        default_json: default_json.clone(),
+        minimum: (try std.num.parse_i64(lowest)).ok(),
+        maximum: (try std.num.parse_i64(highest)).ok(),
+        ..outer.inner()
+    })
+}
+
+pub fn mcp.internal.any_property(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    write_any(mut w, Notes { description: description.clone() })
+}
+
+pub fn mcp.internal.close_object(mut w: std.json.Writer, notes: Notes, description: str, required_json: str, closed: bool) {
+    w.end_object()
+    if required_json.len() > 0 { put_raw(mut w, "required", required_json) }
+    if closed { w.field_bool("additionalProperties", false) }
+    notes.or_described(description).write(mut w)
+    w.end_object()
+}
+
+pub fn mcp.internal.choice(mut w: std.json.Writer, notes: Notes, description: str, names_json: str) {
+    w.begin_object()
+    w.field_str("type", "string")
+    put_raw(mut w, "enum", names_json)
+    notes.or_described(description).write(mut w)
+    w.end_object()
+}
+
+priv fn Notes.or_described(n: Notes, description: str) -> Notes {
+    Notes {
+        description: if n.description.len() > 0 { n.description.clone() } else { description.clone() },
+        header: n.header.clone(),
+        default_json: n.default_json.clone(),
+    }
+}

@@ -1,0 +1,53 @@
+namespace mcp_http
+
+priv layer Clock: mcp.Tools {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> { [mcp.Tool { name: "whoami" }] }
+    fn call(call: mcp.Call) -> mcp.Reply { mcp.Reply.text("you are ${call.caller.id}") }
+}
+
+priv layer Badge: Gate {
+    fn admit(request: http.Request) -> Admission {
+        match request.bearer() {
+            .Some(token) if token == "good" => .Allow(mcp.Caller { id: "ann" }),
+            _ => .Deny { status: 401, message: "Sign in first", challenge: "Bearer" },
+        }
+    }
+}
+
+priv const ASK: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami"}}"#
+
+priv fn site() -> Site { Site { server: mcp.Server { name: "clock", version: "1" }, origins: ["https://app.example"], max_body: 200 } }
+
+priv fn posted(body: str, headers: Vec<(str, str)>) -> http.TestRes {
+    provide { Clock, Badge, Endpoint(site()) } {
+        let req = http.TestReq.post("/mcp").body_text(body)
+        for (name, value) in headers { req = (move req).header(name, value) }
+        http.call_exchange(req)
+    }
+}
+
+priv const JSON: (str, str) = ("Content-Type", "application/json")
+priv const GOOD: (str, str) = ("Authorization", "Bearer good")
+
+test "an admitted caller reaches the tool" {
+    let r = posted(ASK, [JSON, GOOD])
+    assert r.status == 200
+    assert (r.body_text() ?? "").contains("you are ann")
+}
+
+test "the gate, the origin, the type and the size are checked first" {
+    assert posted(ASK, [JSON]).status == 401
+    assert posted(ASK, [JSON, GOOD, ("Origin", "https://evil.example")]).status == 403
+    assert posted(ASK, [JSON, GOOD, ("Origin", "http://localhost.evil.example")]).status == 403
+    assert posted(ASK, [JSON, GOOD, ("Origin", "https://app.example")]).status == 200
+    assert posted(ASK, [JSON, GOOD, ("Origin", "http://localhost:5173")]).status == 200
+    assert posted(ASK, [GOOD, ("Content-Type", "text/plain")]).status == 415
+    assert posted(ASK.repeat(4), [JSON, GOOD]).status == 413
+}
+
+test "only POST is served" {
+    provide { Clock, Badge, Endpoint(site()) } {
+        assert http.call_exchange(http.TestReq.get("/mcp")).status == 405
+        assert http.call_exchange(http.TestReq.get("/other")).status == 404
+    }
+}

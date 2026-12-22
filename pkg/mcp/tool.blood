@@ -1,0 +1,172 @@
+namespace mcp
+
+pub struct Caller {
+    pub id: str = ""
+    pub scopes: Vec<str> = []
+}
+
+@derive(Copy)
+pub struct Hints {
+    pub read_only: Option<bool> = .None
+    pub destructive: Option<bool> = .None
+    pub idempotent: Option<bool> = .None
+    pub open_world: Option<bool> = .None
+}
+
+pub struct Tool {
+    pub name: str
+    pub description: str = ""
+    pub title: str = ""
+    pub input_schema: str = EMPTY_INPUT
+    pub output_schema: str = ""
+    pub hints: Hints = Hints {}
+    pub scope: str = ""
+    pub client_needs: Vec<str> = []
+    pub meta: str = ""
+}
+
+pub struct Call {
+    pub tool: str
+    pub arguments: str = "{}"
+    pub caller: Caller = Caller {}
+    pub version: Version = LATEST
+    pub client: str = ""
+    pub capabilities: str = "{}"
+}
+
+pub enum Content {
+    Text { text: str }
+    Image { data: Vec<u8>, mime: str }
+    Audio { data: Vec<u8>, mime: str }
+    Link { uri: str, name: str, mime: str }
+    TextResource { uri: str, mime: str, text: str }
+    BlobResource { uri: str, mime: str, data: Vec<u8> }
+}
+
+pub struct Reply {
+    pub content: Vec<Content> = []
+    pub structured: str = ""
+    pub failed: bool = false
+    pub meta: str = ""
+}
+
+pub const EMPTY_INPUT: str = r#"{"type":"object","properties":{}}"#
+
+pub shareable service Tools default Tools.None {
+    fn offered() -> bool { true }
+    fn list(caller: Caller) -> Vec<Tool>;
+    fn call(call: Call) -> Reply;
+}
+
+pub layer Tools.None: Tools {
+    fn offered() -> bool { false }
+    fn list(_caller: Caller) -> Vec<Tool> { [] }
+    fn call(call: Call) -> Reply { Reply.unknown(call) }
+}
+
+pub fn tool<I: Schema>(name: str, description: str) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), input_schema: input_schema_of<I>() }
+}
+
+pub fn Tool.returning<O: Schema>(move t: Tool) -> Tool { Tool { output_schema: output_schema_of<O>(), ..t } }
+
+pub fn Tool.reads(move t: Tool) -> Tool { Tool { hints: Hints { read_only: .Some(true), open_world: .Some(false) }, ..t } }
+
+pub fn Tool.requiring(move t: Tool, scope: str) -> Tool { Tool { scope: scope.clone(), ..t } }
+
+pub fn Tool.open_to(t: Tool, caller: Caller) -> bool { t.scope.len() == 0 || caller.scopes.contains(t.scope) }
+
+pub fn Call.using<I: std.Json>(call: Call, run: I -> Reply) -> Reply {
+    let given: Result<I, std.json.Bad> = try std.json.decode<I>(call.arguments)
+    match given {
+        .Ok(input) => run(input),
+        .Err(bad) => Reply.failure("The arguments of ${call.tool} do not fit its input schema: ${bad.format()}"),
+    }
+}
+
+pub fn Reply.text(text: str) -> Reply { Reply { content: [.Text(text.clone())] } }
+
+pub fn Reply.failure(text: str) -> Reply { Reply { content: [.Text(text.clone())], failed: true } }
+
+pub fn Reply.unknown(call: Call) -> Reply { Reply.failure("There is no tool named ${call.tool}") }
+
+pub fn Reply.data<T: std.Json>(value: T) -> Reply {
+    let json = std.json.encode<T>(value)
+    Reply { content: [.Text(json.clone())], structured: json }
+}
+
+pub fn Reply.with_data<T: std.Json>(move r: Reply, value: T) -> Reply { Reply { structured: std.json.encode<T>(value), ..r } }
+
+pub fn Reply.with(move r: Reply, move part: Content) -> Reply {
+    let content = move r.content
+    content.push(part)
+    Reply { content, structured: r.structured, failed: r.failed, meta: r.meta }
+}
+
+pub fn Tool.write(t: Tool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", t.name)
+    put_text(mut w, "title", t.title)
+    put_text(mut w, "description", t.description)
+    put_raw(mut w, "inputSchema", t.input_schema)
+    if t.output_schema.len() > 0 { put_raw(mut w, "outputSchema", t.output_schema) }
+    t.hints.write(mut w)
+    if t.meta.len() > 0 { put_raw(mut w, "_meta", t.meta) }
+    w.end_object()
+}
+
+priv fn Hints.write(h: Hints, mut w: std.json.Writer) {
+    if h.read_only is .None && h.destructive is .None && h.idempotent is .None && h.open_world is .None { return }
+    w.key("annotations")
+    w.begin_object()
+    w.field_opt<bool>("readOnlyHint", h.read_only)
+    w.field_opt<bool>("destructiveHint", h.destructive)
+    w.field_opt<bool>("idempotentHint", h.idempotent)
+    w.field_opt<bool>("openWorldHint", h.open_world)
+    w.end_object()
+}
+
+pub fn Content.write(c: Content, mut w: std.json.Writer) {
+    w.begin_object()
+    match c {
+        .Text(text) => {
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        },
+        .Image { data, mime } => put_media(mut w, "image", data, mime),
+        .Audio { data, mime } => put_media(mut w, "audio", data, mime),
+        .Link { uri, name, mime } => {
+            w.field_str("type", "resource_link")
+            w.field_str("uri", uri)
+            w.field_str("name", name)
+            put_text(mut w, "mimeType", mime)
+        },
+        .TextResource { uri, mime, text } => {
+            open_resource(mut w, uri, mime)
+            w.field_str("text", text)
+            w.end_object()
+        },
+        .BlobResource { uri, mime, data } => {
+            open_resource(mut w, uri, mime)
+            w.field_str("blob", std.enc.base64_str(data.view_of(), .Standard))
+            w.end_object()
+        },
+    }
+    w.end_object()
+}
+
+priv fn put_media(mut w: std.json.Writer, kind: str, data: Vec<u8>, mime: str) {
+    w.field_str("type", kind)
+    w.field_str("data", std.enc.base64_str(data.view_of(), .Standard))
+    w.field_str("mimeType", mime)
+}
+
+priv fn open_resource(mut w: std.json.Writer, uri: str, mime: str) {
+    w.field_str("type", "resource")
+    w.key("resource")
+    w.begin_object()
+    w.field_str("uri", uri)
+    put_text(mut w, "mimeType", mime)
+}
+
+priv fn put_text(mut w: std.json.Writer, name: str, text: str) { if text.len() > 0 { w.field_str(name, text) } }

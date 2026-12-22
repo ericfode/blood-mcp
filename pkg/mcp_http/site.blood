@@ -1,0 +1,65 @@
+namespace mcp_http
+
+pub const DEFAULT_MAX_BODY: u64 = 1_000_000
+
+pub struct Site {
+    pub server: mcp.Server
+    pub path: str = "/mcp"
+    pub origins: Vec<str> = []
+    pub max_body: u64 = DEFAULT_MAX_BODY
+}
+
+pub enum Admission {
+    Allow { caller: mcp.Caller }
+    Deny { status: u16, message: str, challenge: str }
+}
+
+pub shareable service Gate default Gate.Open { fn admit(request: http.Request) -> Admission; }
+
+pub layer Gate.Open: Gate { fn admit(_request: http.Request) -> Admission { .Allow(mcp.Caller {}) } }
+
+pub fn Site.answer(site: Site, request: http.Request) -> http.Response needs { mcp.Tools, Gate } {
+    if !(request.method() is .Post) { return http.Response.wrong_method("POST") }
+    if request.header("Origin") is .Some(origin) && !site.trusts(origin) { return denied(403, "This origin is not allowed", "") }
+    if !is_json(request.header("Content-Type") ?? "") { return denied(415, "Send application/json", "") }
+    if request.body_bytes().len() > site.max_body { return denied(413, "The request is larger than ${site.max_body} bytes", "") }
+    match Gate.admit(request) {
+        .Deny { status, message, challenge } => denied(status, message, challenge),
+        .Allow { caller } => {
+            let a = site.server.receive(caller, request.body_bytes(), { name => request.header(name) })
+            challenged(if a.body.len() == 0 { http.Response.empty(a.status) } else { json_response(a.status, a.body) }, a.challenge)
+        },
+    }
+}
+
+pub fn Site.trusts(site: Site, origin: str) -> bool {
+    if site.origins.contains(origin) { return true }
+    for local in ["localhost", "127.0.0.1", "[::1]"] {
+        for scheme in ["http://", "https://"] {
+            let base = "$scheme$local"
+            if origin == base || (origin.starts_with("$base:") && is_port(origin[base.len() + 1..origin.len()])) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_port(text: str) -> bool { (try std.num.parse_u64(text)).ok() is .Some(n) && n <= 65_535 }
+
+priv fn is_json(content_type: str) -> bool {
+    let kind = content_type.split(";")
+    kind.len() > 0 && kind[0].trim().eq_ignore_ascii_case("application/json")
+}
+
+priv fn denied(status: u16, message: str, challenge: str) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.invalid_request_msg(message.clone()), mut out)
+    challenged(json_response(status, std.bytes.to_str(out) ?? ""), challenge)
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+priv fn challenged(move r: http.Response, challenge: str) -> http.Response {
+    if challenge.len() == 0 { r } else { r.with_header("WWW-Authenticate", challenge) }
+}

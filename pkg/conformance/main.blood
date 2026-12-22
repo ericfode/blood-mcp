@@ -1,0 +1,79 @@
+namespace conformance
+
+@derive(std.Json, mcp.Schema)
+priv struct Nothing {}
+
+@derive(std.Json, mcp.Schema)
+priv struct Visit {
+    @mcp.Schema(header: "Region")
+    pub zone: str
+}
+
+priv const PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+priv const SOUND: str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAAB9AAACABAAZGF0YQIAAAA="
+
+priv const WIDE_SCHEMA: str = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$defs":{"address":{"$anchor":"addressDef","type":"object","properties":{"street":{"type":"string"},"city":{"type":"string"}}}},"properties":{"name":{"type":"string"},"address":{"$ref":"#/$defs/address"},"contactMethod":{"type":"string","enum":["phone","email"]},"phone":{"type":"string"},"email":{"type":"string"}},"allOf":[{"anyOf":[{"required":["phone"]},{"required":["email"]}]}],"if":{"properties":{"contactMethod":{"const":"phone"}},"required":["contactMethod"]},"then":{"required":["phone"]},"else":{"required":["email"]},"additionalProperties":false}"##
+
+priv fn plain(name: str, description: str) -> mcp.Tool { mcp.tool<Nothing>(name, description) }
+
+priv fn bytes(encoded: str) -> Vec<u8> { std.enc.base64_decode_vec(encoded, .Standard) catch { std.Malformed { .. } => [] } }
+
+priv fn picture() -> mcp.Content { .Image { data: bytes(PIXEL), mime: "image/png" } }
+
+layer Desk: mcp.Tools {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> {
+        [
+            plain("test_simple_text", "Answers with text"),
+            plain("test_image_content", "Answers with an image"),
+            plain("test_audio_content", "Answers with sound"),
+            plain("test_embedded_resource", "Answers with a resource"),
+            plain("test_multiple_content_types", "Answers with several parts"),
+            plain("test_error_handling", "Always fails"),
+            plain("test_streaming_elicitation", "Answers at once"),
+            plain("test_logging_tool", "Answers without a log"),
+            mcp.Tool { name: "test_missing_capability", description: "Needs sampling", client_needs: ["sampling"] },
+            mcp.Tool { name: "json_schema_2020_12_tool", description: "Keeps every schema word", input_schema: WIDE_SCHEMA },
+            mcp.tool<Visit>("visit_region", "Mirrors its argument in a header"),
+        ]
+    }
+    fn call(call: mcp.Call) -> mcp.Reply {
+        match call.tool {
+            "test_simple_text" => mcp.Reply.text("This is a simple text response for testing."),
+            "test_image_content" => mcp.Reply { content: [picture()] },
+            "test_audio_content" => mcp.Reply { content: [.Audio { data: bytes(SOUND), mime: "audio/wav" }] },
+            "test_embedded_resource" => mcp.Reply { content: [.TextResource { uri: "test://embedded-resource", mime: "text/plain", text: "This is an embedded resource content." }] },
+            "test_multiple_content_types" => mcp.Reply.text("Multiple content types test:").with(picture()).with(.TextResource {
+                uri: "test://mixed-content-resource",
+                mime: "application/json",
+                text: r#"{"test":"data","value":123}"#,
+            }),
+            "test_error_handling" => mcp.Reply.failure("This tool intentionally returns an error for testing"),
+            "visit_region" => call.using<Visit> { v => mcp.Reply.text(v.zone) },
+            _ => mcp.Reply.text("done"),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Desk, mcp_http.Gate.Open } {
+        let given = std.os.args()
+        let port = if given.len() > 0 { (try std.num.parse_u64(given[0])).ok() ?? 3000 } else { 3000 }
+        let site = mcp_http.Site { server: mcp.Server { name: "blood-mcp-conformance", version: "0.1.0" } }
+        try {
+            let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: port.to_u16() })?
+            defer handle.release()
+            site.serve(move bound, http.WorkerConfig {})?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => stopped("the socket failed: $path"),
+            mcp_http.ServeError.Socket { error } => stopped("the socket failed: ${error.path}"),
+            mcp_http.ServeError.BadPath { path } => stopped("$path is not a path"),
+            mcp_http.ServeError.TooManyWorkers { limit } => stopped("at most $limit workers run here"),
+        }
+    }
+}
+
+priv fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}

@@ -1,0 +1,412 @@
+namespace mcp
+
+pub const HEADER_MISMATCH: i32 = -32020
+pub const MISSING_CAPABILITY: i32 = -32021
+pub const UNSUPPORTED_VERSION: i32 = -32022
+
+pub const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+pub const CLIENT_KEY: str = "io.modelcontextprotocol/clientInfo"
+pub const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+pub const SERVER_KEY: str = "io.modelcontextprotocol/serverInfo"
+
+pub struct Server {
+    pub name: str
+    pub version: str
+    pub title: str = ""
+    pub instructions: str = ""
+    pub fresh_ms: u64 = 0
+    pub resource_metadata: str = ""
+}
+
+pub struct Answer {
+    pub status: u16
+    pub body: str = ""
+    pub challenge: str = ""
+}
+
+priv struct Fault {
+    priv status: u16
+    priv error: jsonrpc.RpcError
+    priv challenge: str = ""
+}
+
+priv struct Asked {
+    priv version: Version
+    priv client: str = ""
+    priv capabilities: str = "{}"
+}
+
+pub fn Server.receive(s: Server, caller: Caller, body: [u8], header: str -> Option<str>) -> Answer needs { Tools } {
+    let incoming: Result<jsonrpc.Incoming, jsonrpc.Error> = try jsonrpc.parse_incoming_bytes(body)
+    match incoming {
+        .Err(e) => refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.new(e.code, e.message.clone()) }),
+        .Ok(parsed) => match parsed {
+            .Single { item } => {
+                if item is .Invalid { .. } && (try jsonrpc.parse_response_bytes(body)).is_ok() { return Answer { status: 202 } }
+                s.receive_one(caller, item, header)
+            },
+            .Batch { items } => s.receive_batch(caller, items, header),
+        },
+    }
+}
+
+priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.IncomingItem>, header: str -> Option<str>) -> Answer needs { Tools } {
+    let batches = match header(VERSION_HEADER) { .Some(v) => v == Version.V20250326.name(), .None => true }
+    if !batches {
+        return refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.invalid_request_msg("This protocol version has no batches") })
+    }
+    let out = ""
+    for item in items {
+        let one = s.receive_one(caller, item, header)
+        if one.body.len() == 0 { continue }
+        out.push(if out.len() == 0 { "[" } else { "," })
+        out.push(one.body)
+    }
+    if out.len() == 0 { return Answer { status: 202 } }
+    out.push("]")
+    Answer { status: 200, body: out }
+}
+
+priv fn Server.receive_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, header: str -> Option<str>) -> Answer needs { Tools } {
+    match item {
+        .Invalid { id, error } => refused(id, Fault { status: 400, error: error.clone() }),
+        .Notification { .. } => Answer { status: 202 },
+        .Request { request } => {
+            if request.id is .Null {
+                return refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.invalid_request_msg("A request id must not be null") })
+            }
+            let params = match request.params { .Some(p) => p.clone(), .None => "{}" }
+            let done: Result<str, Fault> = try s.serve(caller, request.method, params, header)
+            match done {
+                .Ok(result) => answered(request.id, result),
+                .Err(fault) => refused(request.id, fault),
+            }
+        },
+    }
+}
+
+priv fn Server.serve(s: Server, caller: Caller, method: str, params: str, header: str -> Option<str>) -> str needs { Tools } fails { Fault } {
+    let asked = read_terms(method, params, header)?
+    if asked.version.has_handshake() {
+        match method {
+            "initialize" => s.initialized(params),
+            "ping" => "{}",
+            "tools/list" => s.tools_listed(caller, asked.version)?,
+            "tools/call" => s.tool_called(caller, asked, params, header)?,
+            _ => fail unknown_method(method, 200),
+        }
+    } else {
+        match method {
+            "server/discover" => s.discovered(),
+            "tools/list" => s.tools_listed(caller, asked.version)?,
+            "tools/call" => s.tool_called(caller, asked, params, header)?,
+            _ => fail unknown_method(method, 404),
+        }
+    }
+}
+
+priv fn read_terms(method: str, params: str, header: str -> Option<str>) -> Asked fails { Fault } {
+    let root = std.json.Cursor.new(params)
+    let meta = meta_of(root)
+    let stated = meta_text(meta, VERSION_KEY)
+    let sent = header(VERSION_HEADER)
+    let handshake = stated is .None && match sent {
+        .None => true,
+        .Some(name) => match Version.parse(name) { .Some(v) => v.has_handshake(), .None => false },
+    }
+    if handshake {
+        let version = match sent { .Some(name) => Version.parse(name) ?? Version.V20250326, .None => Version.V20250326 }
+        return Asked { version }
+    }
+    let named = match (sent, stated) {
+        (.Some(a), .Some(b)) => {
+            if a != b { fail mismatch(VERSION_HEADER, a, b) }
+            b
+        },
+        (.None, .Some(b)) => fail absent(VERSION_HEADER, b),
+        (.Some(a), .None) => {
+            if Version.parse(a) is .None { fail unsupported(a) }
+            fail bad_request("params._meta needs $VERSION_KEY")
+        },
+        (.None, .None) => fail bad_request("params._meta needs $VERSION_KEY"),
+    }
+    let version = match Version.parse(named) {
+        .Some(v) if !v.has_handshake() => v,
+        _ => fail unsupported(named),
+    }
+    let .Some(capabilities) = meta_object(meta, CAPABILITIES_KEY) else {
+        fail bad_request("params._meta needs $CAPABILITIES_KEY")
+    }
+    expect_header(METHOD_HEADER, method, header(METHOD_HEADER))?
+    if named_field(method) is .Some(field) {
+        let .Some(name) = text_field(params, field) else { fail bad_request("params needs $field") }
+        expect_header(NAME_HEADER, name, header(NAME_HEADER))?
+    }
+    Asked { version, client: client_name(meta), capabilities }
+}
+
+priv fn named_field(method: str) -> Option<str> {
+    match method {
+        "tools/call" | "prompts/get" => .Some("name"),
+        "resources/read" => .Some("uri"),
+        _ => .None,
+    }
+}
+
+priv fn expect_header(name: str, stated: str, sent: Option<str>) fails { Fault } {
+    let .Some(raw) = sent else { fail absent(name, stated) }
+    let .Some(value) = decode_header(raw) else { fail mismatch(name, raw, stated) }
+    if value != stated { fail mismatch(name, value, stated) }
+}
+
+priv fn Server.discovered(s: Server) -> str needs { Tools } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("resultType", "complete")
+    w.key("supportedVersions")
+    w.begin_array()
+    w.str(LATEST.name())
+    w.end_array()
+    write_capabilities(mut w)
+    if s.instructions.len() > 0 { w.field_str("instructions", s.instructions) }
+    s.write_freshness(mut w, "public")
+    s.write_meta(mut w, [])
+    w.end_object()
+    w.finish()
+}
+
+priv fn Server.initialized(s: Server, params: str) -> str needs { Tools } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", Version.agree(text_field(params, "protocolVersion") ?? "").name())
+    write_capabilities(mut w)
+    w.key("serverInfo")
+    s.write_info(mut w)
+    if s.instructions.len() > 0 { w.field_str("instructions", s.instructions) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn Server.tools_listed(s: Server, caller: Caller, version: Version) -> str needs { Tools } fails { Fault } {
+    if !Tools.offered() { fail unknown_method("tools/list", if version.has_handshake() { 200 } else { 404 }) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !version.has_handshake() { w.field_str("resultType", "complete") }
+    w.key("tools")
+    w.begin_array()
+    for t in Tools.list(caller) { if t.open_to(caller) { t.write(mut w) } }
+    w.end_array()
+    if !version.has_handshake() {
+        s.write_freshness(mut w, "private")
+        s.write_meta(mut w, [])
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn Server.tool_called(s: Server, caller: Caller, asked: Asked, params: str, header: str -> Option<str>) -> str needs { Tools } fails { Fault } {
+    let .Some(name) = text_field(params, "name") else { fail bad_params("params needs name") }
+    let listed = Tools.list(caller)
+    let .Some(at) = listed.find_index({ t => t.name == name }) else { fail bad_params("Unknown tool: $name") }
+    let tool = listed[at]
+    if !tool.open_to(caller) { fail s.needs_scope(tool.scope) }
+    let arguments = object_field(params, "arguments")?
+    if !asked.version.has_handshake() {
+        expect_params(tool.input_schema, arguments, header)?
+        expect_capabilities(tool.client_needs, asked.capabilities)?
+    }
+    let reply = Tools.call(Call {
+        tool: name,
+        arguments,
+        caller: caller.clone(),
+        version: asked.version,
+        client: asked.client.clone(),
+        capabilities: asked.capabilities.clone(),
+    })
+    try { s.written(reply, asked.version)? } catch {
+        std.json.Bad { .. } => fail Fault { status: 500, error: jsonrpc.RpcError.internal_error("The tool reply holds broken JSON") },
+    }
+}
+
+priv fn expect_params(input_schema: str, arguments: str, header: str -> Option<str>) fails { Fault } {
+    let marked: Vec<ParamHeader> = try { param_headers(input_schema)? } catch {
+        std.json.Bad { .. } => fail Fault { status: 500, error: jsonrpc.RpcError.internal_error("The tool has a broken input schema") },
+    }
+    for p in marked {
+        let name = "$PARAM_HEADER_PREFIX${p.name}"
+        match (param_header_value(arguments, p.path), header(name)) {
+            (.None, .None) => (),
+            (.Some(stated), .None) => fail absent(name, stated),
+            (.None, .Some(sent)) => fail mismatch(name, sent, "nothing"),
+            (.Some(stated), .Some(sent)) => {
+                let .Some(value) = decode_header(sent) else { fail mismatch(name, sent, stated) }
+                if !same_header_value(value, stated) { fail mismatch(name, value, stated) }
+            },
+        }
+    }
+}
+
+priv fn expect_capabilities(needs: Vec<str>, declared: str) fails { Fault } {
+    let missing: Vec<str> = []
+    for need in needs { if !has_field(declared, need) { missing.push(need.clone()) } }
+    if missing.len() == 0 { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("requiredCapabilities")
+    w.begin_object()
+    for need in missing {
+        w.key(need)
+        w.begin_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    fail Fault { status: 400, error: jsonrpc.RpcError { code: MISSING_CAPABILITY, message: "This tool needs a client with: ${std.text.join(missing, ", ")}", data: .Some(w.finish()) } }
+}
+
+priv fn Server.written(s: Server, r: Reply, version: Version) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !version.has_handshake() { w.field_str("resultType", "complete") }
+    w.key("content")
+    w.begin_array()
+    for part in r.content { part.write(mut w) }
+    w.end_array()
+    if r.structured.len() > 0 && (!version.has_handshake() || r.structured.starts_with("{")) { w.field_raw("structuredContent", r.structured)? }
+    if r.failed { w.field_bool("isError", true) }
+    if !version.has_handshake() { s.write_meta(mut w, fields_of(r.meta)?) } else if r.meta.len() > 0 { w.field_raw("_meta", r.meta)? }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_capabilities(mut w: std.json.Writer) needs { Tools } {
+    w.key("capabilities")
+    w.begin_object()
+    if Tools.offered() {
+        w.key("tools")
+        w.begin_object()
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn Server.write_freshness(s: Server, mut w: std.json.Writer, scope: str) {
+    w.field_u64("ttlMs", s.fresh_ms)
+    w.field_str("cacheScope", scope)
+}
+
+priv fn Server.write_info(s: Server, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", s.name)
+    put_text(mut w, "title", s.title)
+    w.field_str("version", s.version)
+    w.end_object()
+}
+
+priv fn Server.write_meta(s: Server, mut w: std.json.Writer, extra: Vec<(str, str)>) {
+    w.key("_meta")
+    w.begin_object()
+    for (name, json) in extra { put_raw(mut w, name, json) }
+    w.key(SERVER_KEY)
+    s.write_info(mut w)
+    w.end_object()
+}
+
+priv fn fields_of(object: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if object.len() == 0 { return out }
+    let c = std.json.Cursor.new(object)
+    while c.next_field()? is .Some(f) { out.push((f.key_str()?, std.bytes.to_str(f.value.raw()?) ?? "null")) }
+    out
+}
+
+priv fn Server.needs_scope(s: Server, scope: str) -> Fault {
+    let challenge = "Bearer error=\"insufficient_scope\", scope=\"$scope\""
+    if s.resource_metadata.len() > 0 { challenge.push(", resource_metadata=\"${s.resource_metadata}\"") }
+    Fault { status: 403, error: jsonrpc.RpcError.invalid_request_msg("This tool needs the scope $scope"), challenge }
+}
+
+priv fn answered(id: jsonrpc.Id, result: str) -> Answer {
+    let out = std.bytes.Bytes.with_capacity(result.len() + 64)
+    try { jsonrpc.encode_result_raw_into(id, result, mut out)? } catch {
+        jsonrpc.Error { .. } => return refused(id, Fault { status: 200, error: jsonrpc.RpcError.internal_error("The result is not valid JSON") }),
+    }
+    Answer { status: 200, body: std.bytes.to_str(out) ?? "" }
+}
+
+priv fn refused(id: jsonrpc.Id, fault: Fault) -> Answer {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, fault.error, mut out)
+    Answer { status: fault.status, body: std.bytes.to_str(out) ?? "", challenge: fault.challenge.clone() }
+}
+
+priv fn unknown_method(method: str, status: u16) -> Fault { Fault { status, error: jsonrpc.RpcError.method_not_found_name(method) } }
+
+priv fn bad_request(message: str) -> Fault { Fault { status: 400, error: jsonrpc.RpcError.invalid_params(message.clone()) } }
+
+priv fn bad_params(message: str) -> Fault { Fault { status: 200, error: jsonrpc.RpcError.invalid_params(message.clone()) } }
+
+priv fn mismatch(name: str, sent: str, stated: str) -> Fault {
+    Fault { status: 400, error: jsonrpc.RpcError.new(HEADER_MISMATCH, "Header mismatch: $name says '$sent' and the body says '$stated'") }
+}
+
+priv fn absent(name: str, stated: str) -> Fault {
+    Fault { status: 400, error: jsonrpc.RpcError.new(HEADER_MISMATCH, "Header mismatch: $name is missing and the body says '$stated'") }
+}
+
+priv fn unsupported(requested: str) -> Fault {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("supported")
+    w.begin_array()
+    w.str(LATEST.name())
+    w.end_array()
+    w.field_str("requested", requested)
+    w.end_object()
+    Fault { status: 400, error: jsonrpc.RpcError { code: UNSUPPORTED_VERSION, message: "Unsupported protocol version", data: .Some(w.finish()) } }
+}
+
+priv fn meta_of(root: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { root.opt_field("_meta")? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn meta_text(meta: Option<std.json.Cursor>, key: str) -> Option<str> {
+    let .Some(m) = meta else { return .None }
+    try { m.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn meta_object(meta: Option<std.json.Cursor>, key: str) -> Option<str> {
+    let .Some(m) = meta else { return .None }
+    try {
+        let .Some(c) = m.opt_field(key)? else { return .None }
+        if c.kind()? is .Object { (try std.bytes.to_str(c.raw()?)).ok() } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn client_name(meta: Option<std.json.Cursor>) -> str {
+    match meta_object(meta, CLIENT_KEY) { .Some(info) => text_field(info, "name") ?? "", .None => "" }
+}
+
+priv fn text_field(object: str, key: str) -> Option<str> {
+    try { std.json.Cursor.new(object).opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn has_field(object: str, key: str) -> bool {
+    try { std.json.Cursor.new(object).opt_field(key)? is .Some(_) } catch { std.json.Bad { .. } => false }
+}
+
+priv fn object_field(object: str, key: str) -> str fails { Fault } {
+    let c = std.json.Cursor.new(object)
+    let given: Result<Option<str>, std.json.Bad> = try read_object(c, key)
+    match given {
+        .Ok(.Some(raw)) => raw,
+        .Ok(.None) => "{}",
+        .Err(_) => fail bad_params("params.$key must be an object"),
+    }
+}
+
+priv fn read_object(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(value) = c.opt_field(key)? else { return .None }
+    if !(value.kind()? is .Object) { fail std.json.Bad { at: value.offset(), expected: "an object", found: .Other } }
+    (try std.bytes.to_str(value.raw()?)).ok()
+}

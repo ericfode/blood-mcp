@@ -1,0 +1,59 @@
+namespace mcp_http
+
+pub enum ServeError {
+    Socket { error: std.sys.IoError }
+    BadPath { path: str }
+    TooManyWorkers { limit: u64 }
+}
+
+priv const ENDPOINT: u32 = 1
+
+pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, Gate } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, site.path, ENDPOINT, http.RoutePolicy { max_body: .Some(site.max_body), body_plan: .Worker { max_bytes: .Some(site.max_body) } })?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() == ENDPOINT { return .Reply(site.answer(req)) }
+        .Reply(if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(404) })
+    }
+}
+
+pub layer Hands(move site: Site): http.WorkerHandler needs { mcp.Tools, Gate } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(site.answer(req)) }
+}
+
+pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.WorkerConfig) needs { mcp.Tools, Gate, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ServeError } {
+    let made: Result<http.WorkerPool, http.WorkerLimitExceeded> = try http.WorkerPool.new(workers)
+    let pool = match move made {
+        .Ok(p) => p,
+        .Err(e) => {
+            bound.close()
+            fail ServeError.TooManyWorkers { limit: e.limit }
+        },
+    }
+    defer pool.release()
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(pool), Endpoint(site), Hands(site.clone()) } {
+        let ended: Option<ServeError> = scope {
+            let running = fork { pool.run() }
+            let how: Option<ServeError> = try {
+                bound.run()?
+                .None
+            } catch {
+                std.sys.IoError { kind, path } => .Some(ServeError.Socket { error: std.sys.IoError { kind, path } }),
+                http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some(ServeError.BadPath { path: site.path.clone() }),
+            }
+            pool.close()
+            std.tasks.Task.join_ok<()>(move running)
+            how
+        }
+        if ended is .Some(error) { fail error.clone() }
+    }
+}
+
+pub fn ServeError.format(e: ServeError) -> str {
+    match e {
+        .Socket { error } => "the socket failed: ${error.path}",
+        .BadPath { path } => "$path is not a path a server can listen on",
+        .TooManyWorkers { limit } => "this machine runs at most $limit workers",
+    }
+}

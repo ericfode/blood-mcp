@@ -1,2 +1,53 @@
 # blood-mcp
-Model Context Protocol servers and clients for Blood
+
+Model Context Protocol servers for [Blood](https://github.com/anomalyco/blood) 0.0.19: tools over streamable HTTP, with input schemas made from Blood types. One endpoint serves the 2026-07-28 protocol and the three before it (2025-11-25, 2025-06-18, 2025-03-26).
+
+```sh
+blood pkg add github:ericfode/blood-mcp@v0.1.0 --path pkg/mcp
+blood pkg add github:ericfode/blood-mcp@v0.1.0 --path pkg/mcp_http
+```
+
+```blood
+@derive(std.Json, mcp.Schema)
+struct Pair {
+    @mcp.Schema(description: "The first number")
+    pub a: i64
+    pub b: i64
+}
+
+layer Desk: mcp.Tools {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> { [mcp.tool<Pair>("add", "Adds two numbers").reads()] }
+    fn call(call: mcp.Call) -> mcp.Reply {
+        match call.tool {
+            "add" => call.using<Pair> { p => mcp.Reply.text("${p.a + p.b}") },
+            _ => mcp.Reply.unknown(call),
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Desk, mcp_http.Gate.Open } {
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: 3000 })?
+        defer handle.release()
+        mcp_http.Site { server: mcp.Server { name: "desk", version: "1.0.0" } }.serve(move bound, http.WorkerConfig {})?
+    }
+}
+```
+
+| Entry point | Use |
+|---|---|
+| `mcp.Tools` | the service you write: `list` and `call` |
+| `mcp.Schema` | derive it for a tool's input or output type; attributes `description`, `rename`, `header`, `minimum`, `maximum`, `any`, `closed` |
+| `mcp.tool<I>(name, description)` | a tool whose input schema comes from `I`; then `.returning<O>()`, `.reads()`, `.requiring(scope)` |
+| `call.using<I> { input => .. }` | reads the arguments, or answers with a tool failure that says what does not fit |
+| `mcp.Reply` | `text`, `data`, `failure`, `with`, `with_data` |
+| `mcp_http.Site.serve` | a whole server on a bound socket |
+| `mcp_http.Site.answer` | one request to one response, for a server that has its own routes |
+| `mcp_http.Gate` | decides who the caller is from the request; `Gate.Open` lets everyone in |
+| `mcp.Server.receive` | the protocol without HTTP: caller, body and a header lookup in, status and body out |
+
+A field renamed for `std.Json` needs the same `rename` in `@mcp.Schema`. A browser page may call the server only from this machine or from an address in `Site.origins`.
+
+Not here yet: progress and cancellation, resources, prompts, sessions and notifications, a client, and interactive pages.
+
+`bash gate.sh` runs the tests, the protocol model, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` from the official MCP conformance suite.

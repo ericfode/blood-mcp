@@ -1,0 +1,31 @@
+namespace mcp
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Version { V20250326, V20250618, V20251125, V20260728 }
+
+pub const LATEST: Version = Version.V20260728
+
+pub fn Version.name(v: Version) -> str {
+    match v {
+        .V20250326 => "2025-03-26",
+        .V20250618 => "2025-06-18",
+        .V20251125 => "2025-11-25",
+        .V20260728 => "2026-07-28",
+    }
+}
+
+pub fn Version.parse(name: str) -> Option<Version> {
+    for v in [Version.V20250326, Version.V20250618, Version.V20251125, Version.V20260728] {
+        if v.name() == name { return .Some(v) }
+    }
+    .None
+}
+
+pub fn Version.has_handshake(v: Version) -> bool { v < Version.V20260728 }
+
+pub fn Version.agree(requested: str) -> Version {
+    match Version.parse(requested) {
+        .Some(v) if v.has_handshake() => v,
+        _ => .V20251125,
+    }
+}
