@@ -1,0 +1,88 @@
+namespace mcp.fold_tests
+
+priv struct Dice { priv seed: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.seed = d.seed * 6364136223846793005 + 1442695040888963407
+    (d.seed >> 33) % sides
+}
+
+priv const WORDS: str = "a\"b\\c\né日🙂 plain text that goes on"
+
+priv fn made(mut d: Dice, depth: u64) -> str {
+    match d.roll(if depth == 0 { 4 } else { 8 }) {
+        0 => "${d.roll(1_000_000)}",
+        1 => if d.roll(2) == 0 { "true" } else { "null" },
+        2 | 3 => std.json.encode<str>(WORDS.repeat(d.roll(30))),
+        4 | 5 => {
+            let rows: Vec<str> = []
+            for _ in 0..d.roll(24) { rows.push(made(mut d, depth - 1)) }
+            "[${std.text.join(rows, ",")}]"
+        },
+        _ => {
+            let fields: Vec<str> = []
+            for i in 0..d.roll(16) { fields.push("\"k$i\":${made(mut d, depth - 1)}") }
+            "{${std.text.join(fields, ",")}}"
+        },
+    }
+}
+
+priv fn folded(json: str, max_bytes: u64) -> mcp.Folded fails { std.json.Bad } { mcp.fold(json, mcp.Budget { max_bytes, newest_last: ["trace"] })? }
+
+priv fn is_json(text: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(text)
+        c.skip_value()?
+        c.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+test "a folded reply is JSON, fits its budget and is untouched when it already fits" {
+    let d = Dice { seed: 7 }
+    let cuts: u64 = 0
+    for _ in 0..400 {
+        let json = made(mut d, 4)
+        for room in [128u64, 199, 200, 512, 4_000, 64_000] {
+            let f = folded(json, room)?
+            assert is_json(f.json)
+            assert f.json.len() <= room
+            assert f.whole_bytes == json.len()
+            assert f.cut == (json.len() > room)
+            if f.cut { cuts += 1 } else { assert f.json == json }
+        }
+    }
+    assert cuts > 300
+}
+
+test "a long list keeps its first rows and counts the rest" {
+    let rows = [ "{\"id\":$i,\"note\":\"${"x".repeat(80)}\"}" for i in 0..100 ]
+    let f = folded("{\"total\":100,\"rows\":[${std.text.join(rows, ",")}]}", 1_000)?
+    assert f.json.starts_with("{\"total\":100,\"rows\":[{\"id\":0,")
+    assert f.json.contains("more rows, ")
+    let whole = folded("{\"total\":100,\"rows\":[${std.text.join(rows, ",")}]}", 128)?
+    assert whole.json == "\"[not shown: 2 fields, ${whole.whole_bytes} bytes]\""
+}
+
+test "a list that ends with the newest keeps its end" {
+    let rows = [ "{\"id\":$i,\"note\":\"${"x".repeat(80)}\"}" for i in 0..100 ]
+    let f = folded("{\"trace\":[${std.text.join(rows, ",")}]}", 1_000)?
+    assert f.json.starts_with("{\"trace\":[\"[not shown: ")
+    assert f.json.contains("{\"id\":99,")
+    assert !f.json.contains("{\"id\":0,")
+}
+
+test "long text is cut between characters and says how long it was" {
+    let f = folded(std.json.encode<str>("🙂".repeat(200)), 128)?
+    assert f.json.ends_with("... [not shown: 802 bytes in full]\"")
+    assert f.json.starts_with("\"🙂")
+}
+
+test "small fields stay when a large one must go" {
+    let many = [ "\"big$i\":\"${"x".repeat(400)}\"" for i in 0..20 ]
+    let f = folded("{${std.text.join(many, ",")},\"ok\":true}", 600)?
+    assert f.json.contains("\"ok\":true")
+    assert f.json.contains("\"[not shown]\":\"")
+}
+
+test "broken JSON is refused" { assert (try folded("{\"a\":", 200)).is_err() }
