@@ -1,0 +1,106 @@
+namespace mcp
+
+pub const PAGE_MIME: str = "text/html;profile=mcp-app"
+pub const PAGE_EXTENSION: str = "io.modelcontextprotocol/ui"
+pub const PAGE_SCHEME: str = "ui://"
+
+@derive(Copy, Eq)
+pub enum Side { Unknown, Model, Page }
+
+@derive(Copy, Eq)
+pub enum Audience { Both, Model, Page }
+
+pub struct PageRules {
+    pub connect: Vec<str> = []
+    pub load: Vec<str> = []
+    pub frame: Vec<str> = []
+    pub base: Vec<str> = []
+    pub camera: bool = false
+    pub microphone: bool = false
+    pub geolocation: bool = false
+    pub clipboard_write: bool = false
+    pub domain: str = ""
+    pub border: Option<bool> = .None
+}
+
+pub fn page(uri: str, name: str, move rules: PageRules) -> Resource {
+    Resource { uri: uri.clone(), name: name.clone(), mime: PAGE_MIME, page: .Some(rules) }
+}
+
+pub fn Tool.showing(move t: Tool, page_uri: str) -> Tool { Tool { page: page_uri.clone(), ..t } }
+
+pub fn Tool.only_for(move t: Tool, audience: Audience) -> Tool { Tool { audience, ..t } }
+
+pub fn Tool.faces(t: Tool, side: Side) -> bool {
+    match (t.audience, side) {
+        (.Both, _) | (_, .Unknown) | (.Model, .Model) | (.Page, .Page) => true,
+        _ => false,
+    }
+}
+
+pub fn Call.shows_pages(call: Call) -> bool {
+    try {
+        let .Some(extensions) = std.json.Cursor.new(call.capabilities).opt_field("extensions")? else { return false }
+        let .Some(pages) = extensions.opt_field(PAGE_EXTENSION)? else { return false }
+        let .Some(types) = pages.opt_field("mimeTypes")? else { return false }
+        types.decode<Vec<str>>()?.contains(PAGE_MIME)
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn Tool.write_meta(t: Tool, mut w: std.json.Writer) {
+    let states_page = t.page.len() > 0 || !(t.audience is .Both)
+    if t.meta.len() == 0 && !states_page { return }
+    w.key("_meta")
+    w.begin_object()
+    write_fields(mut w, t.meta, if states_page { "ui" } else { "" })
+    if states_page {
+        w.key("ui")
+        w.begin_object()
+        put_text(mut w, "resourceUri", t.page)
+        if !(t.audience is .Both) {
+            w.key("visibility")
+            w.begin_array()
+            w.str(if t.audience is .Model { "model" } else { "app" })
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+fn PageRules.write(p: PageRules, mut w: std.json.Writer) {
+    w.begin_object()
+    if p.connect.len() + p.load.len() + p.frame.len() + p.base.len() > 0 {
+        w.key("csp")
+        w.begin_object()
+        put_origins(mut w, "connectDomains", p.connect)
+        put_origins(mut w, "resourceDomains", p.load)
+        put_origins(mut w, "frameDomains", p.frame)
+        put_origins(mut w, "baseUriDomains", p.base)
+        w.end_object()
+    }
+    if p.camera || p.microphone || p.geolocation || p.clipboard_write {
+        w.key("permissions")
+        w.begin_object()
+        for (name, asked) in [("camera", p.camera), ("microphone", p.microphone), ("geolocation", p.geolocation), ("clipboardWrite", p.clipboard_write)] {
+            if asked { put_raw(mut w, name, "{}") }
+        }
+        w.end_object()
+    }
+    put_text(mut w, "domain", p.domain)
+    w.field_opt<bool>("prefersBorder", p.border)
+    w.end_object()
+}
+
+priv fn put_origins(mut w: std.json.Writer, name: str, origins: Vec<str>) {
+    if origins.len() == 0 { return }
+    w.key(name)
+    w.begin_array()
+    for origin in origins { w.str(origin) }
+    w.end_array()
+}
+
+priv fn write_fields(mut w: std.json.Writer, object: str, without: str) {
+    let fields: Vec<(str, str)> = try { fields_of(object)? } catch { std.json.Bad { .. } => [] }
+    for (name, json) in fields { if name != without { put_raw(mut w, name, json) } }
+}

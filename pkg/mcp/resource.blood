@@ -1,0 +1,188 @@
+namespace mcp
+
+pub struct Resource {
+    pub uri: str
+    pub name: str
+    pub title: str = ""
+    pub description: str = ""
+    pub mime: str = ""
+    pub size: Option<u64> = .None
+    pub scope: str = ""
+    pub page: Option<PageRules> = .None
+    pub meta: str = ""
+}
+
+pub struct Template {
+    pub uri: str
+    pub name: str
+    pub title: str = ""
+    pub description: str = ""
+    pub mime: str = ""
+    pub scope: str = ""
+    pub meta: str = ""
+}
+
+pub struct Ask {
+    pub uri: str
+    pub template: str = ""
+    pub values: Vec<(str, str)> = []
+    pub caller: Caller = Caller {}
+    pub version: Version = LATEST
+}
+
+pub enum Body {
+    Text { text: str }
+    Bytes { data: Vec<u8> }
+}
+
+pub struct Part {
+    pub body: Body
+    pub uri: str = ""
+    pub mime: str = ""
+    pub meta: str = ""
+}
+
+pub enum Found {
+    Parts { parts: Vec<Part> }
+    Missing
+    Broken { why: str }
+}
+
+pub shareable service Resources default Resources.None {
+    fn offered() -> bool { true }
+    fn list(caller: Caller) -> Vec<Resource>;
+    fn templates(_caller: Caller) -> Vec<Template> { [] }
+    fn read(ask: Ask) -> Found;
+}
+
+pub layer Resources.None: Resources {
+    fn offered() -> bool { false }
+    fn list(_caller: Caller) -> Vec<Resource> { [] }
+    fn read(_ask: Ask) -> Found { .Missing }
+}
+
+pub fn Found.text(text: str) -> Found { .Parts([Part { body: .Text(text.clone()) }]) }
+
+pub fn Found.data<T: std.Json>(value: T) -> Found { Found.text(std.json.encode<T>(value)) }
+
+pub fn Found.bytes(move data: Vec<u8>) -> Found { .Parts([Part { body: .Bytes(data) }]) }
+
+pub fn Ask.value(ask: Ask, name: str) -> str { value_of(ask.values, name) }
+
+pub fn Resource.requiring(move r: Resource, scope: str) -> Resource { Resource { scope: scope.clone(), ..r } }
+
+pub fn Template.requiring(move t: Template, scope: str) -> Template { Template { scope: scope.clone(), ..t } }
+
+pub fn Template.values(t: Template, uri: str) -> Option<Vec<(str, str)>> {
+    let steps = try { template_steps(t.uri)?.steps } catch { BadTemplate { .. } => return .None }
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    for i in 0..steps.len() {
+        match steps[i] {
+            .Literal(text) => {
+                if !uri[at..uri.len()].starts_with(text) { return .None }
+                at += text.len()
+            },
+            .Value { name, reserved } => {
+                let end = if i + 1 == steps.len() { uri.len() } else { value_end(uri, at, steps[i + 1], i + 2 == steps.len()) ?? at }
+                let raw = uri[at..end]
+                if raw.len() == 0 || (!reserved && (raw.contains("/") || raw.contains("?") || raw.contains("#"))) { return .None }
+                let value = ""
+                try { std.enc.push_percent_decode(mut value, raw)? } catch { std.Malformed { .. } => return .None }
+                out.push((name.clone(), value))
+                at = end
+            },
+        }
+    }
+    if at == uri.len() { .Some(out) } else { .None }
+}
+
+pub struct BadTemplate { pub why: str }
+
+enum Step {
+    Literal { text: str }
+    Value { name: str, reserved: bool }
+}
+
+struct Steps { pub steps: Vec<Step> }
+
+fn template_steps(template: str) -> Steps fails { BadTemplate } {
+    let steps: Vec<Step> = []
+    let pieces = template.split("{")
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        if i == 0 {
+            if piece.contains("}") { fail BadTemplate { why: "$template closes a value it never opened" } }
+            if piece.len() > 0 { steps.push(.Literal(piece.clone())) }
+            continue
+        }
+        let halves = piece.split("}")
+        if halves.len() != 2 { fail BadTemplate { why: "$template has an open value" } }
+        let reserved = halves[0].starts_with("+")
+        let name = if reserved { halves[0][1..halves[0].len()] } else { halves[0] }
+        if name.len() == 0 || !is_plain_name(name) { fail BadTemplate { why: "{${halves[0]}} is not a value this library can match" } }
+        if steps.len() > 0 && steps[steps.len() - 1] is .Value { .. } { fail BadTemplate { why: "$template has two values with nothing between them" } }
+        steps.push(.Value { name: name.clone(), reserved })
+        if halves[1].len() > 0 { steps.push(.Literal(halves[1].clone())) }
+    }
+    Steps { steps }
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    for c in name.chars() { if !(c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }
+    true
+}
+
+priv fn value_end(uri: str, from: u64, next: Step, last: bool) -> Option<u64> {
+    let .Literal(text) = next else { return .None }
+    let rest = uri[from..uri.len()]
+    if last { return if rest.ends_with(text) { .Some(uri.len() - text.len()) } else { .None } }
+    (try std.text.find_from(uri, text, from)).ok()
+}
+
+fn Resource.write(r: Resource, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("uri", r.uri)
+    w.field_str("name", r.name)
+    put_text(mut w, "title", r.title)
+    put_text(mut w, "description", r.description)
+    put_text(mut w, "mimeType", r.mime)
+    w.field_opt<u64>("size", r.size)
+    r.write_meta(mut w, r.meta)
+    w.end_object()
+}
+
+priv fn Resource.write_meta(r: Resource, mut w: std.json.Writer, meta: str) {
+    if meta.len() == 0 && r.page is .None { return }
+    w.key("_meta")
+    w.begin_object()
+    write_fields(mut w, meta, if r.page is .None { "" } else { "ui" })
+    if r.page is .Some(rules) {
+        w.key("ui")
+        rules.write(mut w)
+    }
+    w.end_object()
+}
+
+fn Template.write(t: Template, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("uriTemplate", t.uri)
+    w.field_str("name", t.name)
+    put_text(mut w, "title", t.title)
+    put_text(mut w, "description", t.description)
+    put_text(mut w, "mimeType", t.mime)
+    if t.meta.len() > 0 { put_raw(mut w, "_meta", t.meta) }
+    w.end_object()
+}
+
+fn Part.write(p: Part, mut w: std.json.Writer, of: Resource) {
+    w.begin_object()
+    w.field_str("uri", if p.uri.len() > 0 { p.uri } else { of.uri })
+    put_text(mut w, "mimeType", if p.mime.len() > 0 { p.mime } else { of.mime })
+    match p.body {
+        .Text(text) => w.field_str("text", text),
+        .Bytes(data) => w.field_str("blob", std.enc.base64_str(data.view_of(), .Standard)),
+    }
+    of.write_meta(mut w, p.meta)
+    w.end_object()
+}

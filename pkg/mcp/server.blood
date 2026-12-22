@@ -3,6 +3,7 @@ namespace mcp
 pub const HEADER_MISMATCH: i32 = -32020
 pub const MISSING_CAPABILITY: i32 = -32021
 pub const UNSUPPORTED_VERSION: i32 = -32022
+priv const OLD_NO_RESOURCE: i32 = -32002
 
 pub const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
 pub const CLIENT_KEY: str = "io.modelcontextprotocol/clientInfo"
@@ -36,7 +37,7 @@ priv struct Asked {
     priv capabilities: str = "{}"
 }
 
-pub fn Server.receive(s: Server, caller: Caller, body: [u8], header: str -> Option<str>) -> Answer needs { Tools } {
+pub fn Server.receive(s: Server, caller: Caller, body: [u8], header: str -> Option<str>) -> Answer needs { Tools, Resources, Prompts } {
     let incoming: Result<jsonrpc.Incoming, jsonrpc.Error> = try jsonrpc.parse_incoming_bytes(body)
     match incoming {
         .Err(e) => refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.new(e.code, e.message.clone()) }),
@@ -50,7 +51,7 @@ pub fn Server.receive(s: Server, caller: Caller, body: [u8], header: str -> Opti
     }
 }
 
-priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.IncomingItem>, header: str -> Option<str>) -> Answer needs { Tools } {
+priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.IncomingItem>, header: str -> Option<str>) -> Answer needs { Tools, Resources, Prompts } {
     let batches = match header(VERSION_HEADER) { .Some(v) => v == Version.V20250326.name(), .None => true }
     if !batches {
         return refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.invalid_request_msg("This protocol version has no batches") })
@@ -67,7 +68,7 @@ priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.Incom
     Answer { status: 200, body: out }
 }
 
-priv fn Server.receive_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, header: str -> Option<str>) -> Answer needs { Tools } {
+priv fn Server.receive_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, header: str -> Option<str>) -> Answer needs { Tools, Resources, Prompts } {
     match item {
         .Invalid { id, error } => refused(id, Fault { status: 400, error: error.clone() }),
         .Notification { .. } => Answer { status: 202 },
@@ -85,14 +86,20 @@ priv fn Server.receive_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem
     }
 }
 
-priv fn Server.serve(s: Server, caller: Caller, method: str, params: str, header: str -> Option<str>) -> str needs { Tools } fails { Fault } {
+priv fn Server.serve(s: Server, sender: Caller, method: str, params: str, header: str -> Option<str>) -> str needs { Tools, Resources, Prompts } fails { Fault } {
     let asked = read_terms(method, params, header)?
+    let caller = placed(sender, params)
     if asked.version.has_handshake() {
         match method {
             "initialize" => s.initialized(params),
             "ping" => "{}",
             "tools/list" => s.tools_listed(caller, asked.version)?,
             "tools/call" => s.tool_called(caller, asked, params, header)?,
+            "resources/list" => s.resources_listed(caller, asked.version)?,
+            "resources/templates/list" => s.templates_listed(caller, asked.version)?,
+            "resources/read" => s.resource_read(caller, asked.version, params)?,
+            "prompts/list" => s.prompts_listed(caller, asked.version)?,
+            "prompts/get" => s.prompt_written(caller, asked.version, params)?,
             _ => fail unknown_method(method, 200),
         }
     } else {
@@ -100,6 +107,11 @@ priv fn Server.serve(s: Server, caller: Caller, method: str, params: str, header
             "server/discover" => s.discovered(),
             "tools/list" => s.tools_listed(caller, asked.version)?,
             "tools/call" => s.tool_called(caller, asked, params, header)?,
+            "resources/list" => s.resources_listed(caller, asked.version)?,
+            "resources/templates/list" => s.templates_listed(caller, asked.version)?,
+            "resources/read" => s.resource_read(caller, asked.version, params)?,
+            "prompts/list" => s.prompts_listed(caller, asked.version)?,
+            "prompts/get" => s.prompt_written(caller, asked.version, params)?,
             _ => fail unknown_method(method, 404),
         }
     }
@@ -159,7 +171,7 @@ priv fn expect_header(name: str, stated: str, sent: Option<str>) fails { Fault }
     if value != stated { fail mismatch(name, value, stated) }
 }
 
-priv fn Server.discovered(s: Server) -> str needs { Tools } {
+priv fn Server.discovered(s: Server) -> str needs { Tools, Resources, Prompts } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("resultType", "complete")
@@ -175,7 +187,7 @@ priv fn Server.discovered(s: Server) -> str needs { Tools } {
     w.finish()
 }
 
-priv fn Server.initialized(s: Server, params: str) -> str needs { Tools } {
+priv fn Server.initialized(s: Server, params: str) -> str needs { Tools, Resources, Prompts } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("protocolVersion", Version.agree(text_field(params, "protocolVersion") ?? "").name())
@@ -188,13 +200,87 @@ priv fn Server.initialized(s: Server, params: str) -> str needs { Tools } {
 }
 
 priv fn Server.tools_listed(s: Server, caller: Caller, version: Version) -> str needs { Tools } fails { Fault } {
-    if !Tools.offered() { fail unknown_method("tools/list", if version.has_handshake() { 200 } else { 404 }) }
+    if !Tools.offered() { fail not_offered("tools/list", version) }
+    s.cacheable(version, "tools", { w => for t in Tools.list(caller) { if caller.holds(t.scope) && t.faces(caller.side) { t.write(mut w) } } })
+}
+
+priv fn Server.resources_listed(s: Server, caller: Caller, version: Version) -> str needs { Resources } fails { Fault } {
+    if !Resources.offered() { fail not_offered("resources/list", version) }
+    s.cacheable(version, "resources", { w => for r in Resources.list(caller) { if caller.holds(r.scope) { r.write(mut w) } } })
+}
+
+priv fn Server.templates_listed(s: Server, caller: Caller, version: Version) -> str needs { Resources } fails { Fault } {
+    if !Resources.offered() { fail not_offered("resources/templates/list", version) }
+    s.cacheable(version, "resourceTemplates", { w => for t in Resources.templates(caller) { if caller.holds(t.scope) { t.write(mut w) } } })
+}
+
+priv fn Server.resource_read(s: Server, caller: Caller, version: Version, params: str) -> str needs { Resources } fails { Fault } {
+    if !Resources.offered() { fail not_offered("resources/read", version) }
+    let .Some(uri) = text_field(params, "uri") else { fail bad_params("params needs uri") }
+    let (of, ask) = located(caller, version, uri)?
+    if !caller.holds(of.scope) { fail s.needs_scope(of.scope) }
+    match Resources.read(ask) {
+        .Parts(parts) => s.cacheable(version, "contents", { w => for p in parts { p.write(mut w, of) } }),
+        .Missing => fail no_resource(uri, version),
+        .Broken(why) => fail Fault { status: 200, error: jsonrpc.RpcError.internal_error(why) },
+    }
+}
+
+priv fn Server.prompts_listed(s: Server, caller: Caller, version: Version) -> str needs { Prompts } fails { Fault } {
+    if !Prompts.offered() { fail not_offered("prompts/list", version) }
+    s.cacheable(version, "prompts", { w => for p in Prompts.list(caller) { if caller.holds(p.scope) { p.write(mut w) } } })
+}
+
+priv fn Server.prompt_written(s: Server, caller: Caller, version: Version, params: str) -> str needs { Prompts } fails { Fault } {
+    if !Prompts.offered() { fail not_offered("prompts/get", version) }
+    let .Some(name) = text_field(params, "name") else { fail bad_params("params needs name") }
+    let listed = Prompts.list(caller)
+    let .Some(at) = listed.find_index({ p => p.name == name }) else { fail bad_params("Unknown prompt: $name") }
+    let prompt = listed[at]
+    if !caller.holds(prompt.scope) { fail s.needs_scope(prompt.scope) }
+    let given = object_field(params, "arguments")?
+    let values: Vec<(str, str)> = []
+    for input in prompt.inputs {
+        match text_field(given, input.name) {
+            .Some(value) => values.push((input.name.clone(), value)),
+            .None => if input.required { fail bad_params("The prompt $name needs the text argument ${input.name}") },
+        }
+    }
+    let messages = Prompts.write(Request { prompt: name, values, caller: caller.clone(), version })
     let w = std.json.Writer.new()
     w.begin_object()
     if !version.has_handshake() { w.field_str("resultType", "complete") }
-    w.key("tools")
+    put_text(mut w, "description", prompt.description)
+    w.key("messages")
     w.begin_array()
-    for t in Tools.list(caller) { if t.open_to(caller) { t.write(mut w) } }
+    for m in messages { m.write(mut w) }
+    w.end_array()
+    if !version.has_handshake() { s.write_meta(mut w, []) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn located(caller: Caller, version: Version, uri: str) -> (Resource, Ask) needs { Resources } fails { Fault } {
+    let listed = Resources.list(caller)
+    if listed.find_index({ r => r.uri == uri }) is .Some(at) {
+        return (listed[at].clone(), Ask { uri: uri.clone(), caller: caller.clone(), version })
+    }
+    for t in Resources.templates(caller) {
+        if t.values(uri) is .Some(values) {
+            let of = Resource { uri: uri.clone(), name: t.name.clone(), mime: t.mime.clone(), scope: t.scope.clone() }
+            return (of, Ask { uri: uri.clone(), template: t.uri.clone(), values, caller: caller.clone(), version })
+        }
+    }
+    fail no_resource(uri, version)
+}
+
+priv fn Server.cacheable(s: Server, version: Version, name: str, fill: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !version.has_handshake() { w.field_str("resultType", "complete") }
+    w.key(name)
+    w.begin_array()
+    fill(mut w)
     w.end_array()
     if !version.has_handshake() {
         s.write_freshness(mut w, "private")
@@ -209,7 +295,10 @@ priv fn Server.tool_called(s: Server, caller: Caller, asked: Asked, params: str,
     let listed = Tools.list(caller)
     let .Some(at) = listed.find_index({ t => t.name == name }) else { fail bad_params("Unknown tool: $name") }
     let tool = listed[at]
-    if !tool.open_to(caller) { fail s.needs_scope(tool.scope) }
+    if !caller.holds(tool.scope) { fail s.needs_scope(tool.scope) }
+    if !tool.faces(caller.side) {
+        fail Fault { status: 403, error: jsonrpc.RpcError.invalid_request_msg("$name is ${if tool.audience is .Page { "only for the page" } else { "not for the page" }}") }
+    }
     let arguments = object_field(params, "arguments")?
     if !asked.version.has_handshake() {
         expect_params(tool.input_schema, arguments, header)?
@@ -279,14 +368,12 @@ priv fn Server.written(s: Server, r: Reply, version: Version) -> str fails { std
     w.finish()
 }
 
-priv fn write_capabilities(mut w: std.json.Writer) needs { Tools } {
+priv fn write_capabilities(mut w: std.json.Writer) needs { Tools, Resources, Prompts } {
     w.key("capabilities")
     w.begin_object()
-    if Tools.offered() {
-        w.key("tools")
-        w.begin_object()
-        w.end_object()
-    }
+    if Tools.offered() { put_raw(mut w, "tools", "{}") }
+    if Resources.offered() { put_raw(mut w, "resources", "{}") }
+    if Prompts.offered() { put_raw(mut w, "prompts", "{}") }
     w.end_object()
 }
 
@@ -323,7 +410,7 @@ priv fn fields_of(object: str) -> Vec<(str, str)> fails { std.json.Bad } {
 priv fn Server.needs_scope(s: Server, scope: str) -> Fault {
     let challenge = "Bearer error=\"insufficient_scope\", scope=\"$scope\""
     if s.resource_metadata.len() > 0 { challenge.push(", resource_metadata=\"${s.resource_metadata}\"") }
-    Fault { status: 403, error: jsonrpc.RpcError.invalid_request_msg("This tool needs the scope $scope"), challenge }
+    Fault { status: 403, error: jsonrpc.RpcError.invalid_request_msg("This needs the scope $scope"), challenge }
 }
 
 priv fn answered(id: jsonrpc.Id, result: str) -> Answer {
@@ -338,6 +425,22 @@ priv fn refused(id: jsonrpc.Id, fault: Fault) -> Answer {
     let out = std.bytes.Bytes.new()
     jsonrpc.encode_error_into(id, fault.error, mut out)
     Answer { status: fault.status, body: std.bytes.to_str(out) ?? "", challenge: fault.challenge.clone() }
+}
+
+priv fn not_offered(method: str, version: Version) -> Fault { unknown_method(method, if version.has_handshake() { 200 } else { 404 }) }
+
+priv fn no_resource(uri: str, version: Version) -> Fault {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("uri", uri)
+    w.end_object()
+    let code = if version.has_handshake() { OLD_NO_RESOURCE } else { jsonrpc.ERR_INVALID_PARAMS }
+    Fault { status: 200, error: jsonrpc.RpcError { code, message: "Resource not found", data: .Some(w.finish()) } }
+}
+
+priv fn placed(caller: Caller, params: str) -> Caller {
+    let from_page = caller.side is .Unknown && meta_object(meta_of(std.json.Cursor.new(params)), PAGE_EXTENSION) is .Some(_)
+    if from_page { Caller { id: caller.id.clone(), scopes: caller.scopes.clone(), side: .Page } } else { caller.clone() }
 }
 
 priv fn unknown_method(method: str, status: u16) -> Fault { Fault { status, error: jsonrpc.RpcError.method_not_found_name(method) } }

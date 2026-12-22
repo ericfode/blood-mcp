@@ -19,7 +19,7 @@ priv const ASK: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":
 priv fn site() -> Site { Site { server: mcp.Server { name: "clock", version: "1" }, origins: ["https://app.example"], max_body: 200 } }
 
 priv fn posted(body: str, headers: Vec<(str, str)>) -> http.TestRes {
-    provide { Clock, Badge, Endpoint(site()) } {
+    provide { Clock, mcp.Resources.None, mcp.Prompts.None, Badge, Endpoint(site()) } {
         let req = http.TestReq.post("/mcp").body_text(body)
         for (name, value) in headers { req = (move req).header(name, value) }
         http.call_exchange(req)
@@ -46,7 +46,7 @@ test "the gate, the origin, the type and the size are checked first" {
 }
 
 test "only POST is served" {
-    provide { Clock, Badge, Endpoint(site()) } {
+    provide { Clock, mcp.Resources.None, mcp.Prompts.None, Badge, Endpoint(site()) } {
         assert http.call_exchange(http.TestReq.get("/mcp")).status == 405
         assert http.call_exchange(http.TestReq.get("/other")).status == 404
     }

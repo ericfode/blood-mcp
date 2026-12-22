@@ -1,0 +1,45 @@
+namespace mcp
+
+pub fn audit(caller: Caller) -> Vec<str> needs { Tools, Resources, Prompts } {
+    let out: Vec<str> = []
+    let resources = Resources.list(caller)
+    let tools = Tools.list(caller)
+    let prompts = Prompts.list(caller)
+    note_repeats(mut out, "tool", [t.name.clone() for t in tools])
+    note_repeats(mut out, "resource", [r.uri.clone() for r in resources])
+    note_repeats(mut out, "prompt", [p.name.clone() for p in prompts])
+    for t in tools {
+        if !is_object(t.input_schema) { out.push("tool ${t.name} has an input schema that is not a JSON object") }
+        if t.output_schema.len() > 0 && !is_object(t.output_schema) { out.push("tool ${t.name} has an output schema that is not a JSON object") }
+        if t.meta.len() > 0 && !is_object(t.meta) { out.push("tool ${t.name} has meta that is not a JSON object") }
+        if t.page.len() == 0 { continue }
+        match resources.find_index({ r => r.uri == t.page }) {
+            .None => out.push("tool ${t.name} shows ${t.page}, which is not a resource"),
+            .Some(at) => if resources[at].page is .None { out.push("tool ${t.name} shows ${t.page}, which is not a page") },
+        }
+    }
+    for r in resources {
+        if r.page is .Some(_) && !r.uri.starts_with(PAGE_SCHEME) { out.push("page ${r.uri} must start with $PAGE_SCHEME") }
+        if r.page is .Some(_) && r.mime != PAGE_MIME { out.push("page ${r.uri} must have the type $PAGE_MIME") }
+        if r.meta.len() > 0 && !is_object(r.meta) { out.push("resource ${r.uri} has meta that is not a JSON object") }
+    }
+    for t in Resources.templates(caller) {
+        let read: Result<Steps, BadTemplate> = try template_steps(t.uri)
+        if read is .Err(bad) { out.push(bad.why.clone()) }
+    }
+    out
+}
+
+priv fn note_repeats(mut out: Vec<str>, kind: str, move names: Vec<str>) {
+    let seen = std.Set.new<str>()
+    for name in names { if !seen.insert(name.clone()) { out.push("two of kind $kind are named $name") } }
+}
+
+priv fn is_object(json: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(json)
+        if !(c.kind()? is .Object) { return false }
+        c.skip_value()?
+        c.at_end()
+    } catch { std.json.Bad { .. } => false }
+}

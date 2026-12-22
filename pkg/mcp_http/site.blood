@@ -18,7 +18,7 @@ pub shareable service Gate default Gate.Open { fn admit(request: http.Request) -
 
 pub layer Gate.Open: Gate { fn admit(_request: http.Request) -> Admission { .Allow(mcp.Caller {}) } }
 
-pub fn Site.answer(site: Site, request: http.Request) -> http.Response needs { mcp.Tools, Gate } {
+pub fn Site.answer(site: Site, request: http.Request) -> http.Response needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate } {
     if !(request.method() is .Post) { return http.Response.wrong_method("POST") }
     if request.header("Origin") is .Some(origin) && !site.trusts(origin) { return denied(403, "This origin is not allowed", "") }
     if !is_json(request.header("Content-Type") ?? "") { return denied(415, "Send application/json", "") }
