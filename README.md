@@ -53,6 +53,7 @@ pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
 | `mcp.tool<I>(name, description)` | a tool whose input schema comes from `I`; then `.returning<O>()`, `.reads()`, `.requiring(scope)` |
 | `call.using<I> { input => .. }` | reads the arguments, or answers with a tool failure that says what does not fit |
 | `mcp.Reply` | `text`, `data`, `failure`, `with`, `with_data` |
+| `mcp.fold(json, budget)`, `Reply.compact` | JSON cut to a number of bytes: small fields and first rows stay, and the rest is counted; add the whole value for a page with `.with_data` |
 | `mcp.Resources` | `list`, `templates` and `read`; use `mcp.Resources.None` for a server without them |
 | `mcp.Template` | an address with values, such as `row://{table}/{id}`; `{+path}` also takes `/`, `?` and `#` |
 | `mcp.Prompts` | `list` and `write`; use `mcp.Prompts.None` for a server without them |
@@ -67,6 +68,6 @@ pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
 
 A template value is decoded, so it can hold `/` and `..`: check it before you use it as a path. A field renamed for `std.Json` needs the same `rename` in `@mcp.Schema`. A browser page may call the server only from this machine or from an address in `Site.origins`.
 
-Not here yet: progress and cancellation, sessions and notifications, compact replies, a client, and the page's own end of the bridge.
+Not here yet: progress and cancellation, sessions and notifications, a client, and the page's own end of the bridge.
 
 `bash gate.sh` runs the tests, the protocol model, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` from the official MCP conformance suite.
