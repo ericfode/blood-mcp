@@ -38,14 +38,23 @@ pub struct Catalog {
     pub refused: Vec<(str, str)> = []
 }
 
-priv struct Got {
+struct Got {
     pub status: u16
     pub session: str = ""
     pub challenge: str = ""
     pub excerpt: str = ""
+    pub streams: bool = false
     pub reply: mcp_client.Reply = .Nothing
 }
 
+struct Trace {
+    pub last_event: str = ""
+    pub retry_ms: u64 = 1_000
+    pub heard: bool = false
+}
+
+priv const MOST_RETURNS: u64 = 5
+priv const LONGEST_PAUSE_MS: u64 = 300_000
 priv const READ_BYTES: u64 = 65_536
 priv const EXCERPT_BYTES: u64 = 512
 
@@ -168,19 +177,36 @@ priv fn Remote.deliver(r: Remote, letter: mcp_client.Letter) -> http.ClientRespo
 }
 
 priv fn Remote.exchange(r: Remote, letter: mcp_client.Letter) -> Got needs { http.Client, Listener } fails { Lost } {
-    let req = r.request(http.Method.Post, letter.headers)?.with_json_body(letter.body)
+    let ear = mcp_client.Ear.of(letter)
+    let trace = Trace {}
+    let got = r.visit(letter, mut ear, mut trace)?
+    if r.client.agreed().has_handshake() {
+        for _ in 0..MOST_RETURNS {
+            if ear.done() || trace.last_event.len() == 0 || !trace.pause() { break }
+            let _ = r.visit(r.client.resume(trace.last_event), mut ear, mut trace)?
+        }
+    }
+    got.reply = move ear.reply
+    got
+}
+
+fn Remote.visit(r: Remote, letter: mcp_client.Letter, mut ear: mcp_client.Ear, mut trace: Trace) -> Got needs { http.Client, Listener } fails { Lost } {
+    let stands = letter.body.len() == 0
+    let req = if stands { r.request(http.Method.Get, letter.headers)? } else { r.request(http.Method.Post, letter.headers)?.with_json_body(letter.body) }
     let opened = try { http.Client.open(req)? } catch { err => fail lost(err) }
     let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move body)
     let got = Got { status, session: headers.get(mcp_client.SESSION_HEADER) ?? "", challenge: headers.get("WWW-Authenticate") ?? "" }
     let kind = std.text.ascii_lower_str(headers.get("Content-Type") ?? "")
-    let ear = mcp_client.Ear.of(letter)
-    if kind.starts_with("text/event-stream") { r.follow(mut body, mut ear)? } else {
-        let text = r.read_all(mut body)?
-        if kind.starts_with("application/json") { r.heed(ear.hear(text)) }
-        got.excerpt = text[0..std.text.floor_char_boundary(text, EXCERPT_BYTES)].clone()
+    if kind.starts_with("text/event-stream") {
+        got.streams = true
+        let followed: Result<(), Lost> = try r.follow(mut body, mut ear, mut trace)
+        if followed is .Err(why) && !(why is .Network { .. } && trace.last_event.len() > 0) { fail why.clone() }
+        return got
     }
-    got.reply = move ear.reply
+    let text = r.read_all(mut body)?
+    if kind.starts_with("application/json") { r.heed(ear.hear(text)) }
+    got.excerpt = text[0..std.text.floor_char_boundary(text, EXCERPT_BYTES)].clone()
     got
 }
 
@@ -194,7 +220,7 @@ priv fn Remote.read_all(r: Remote, mut body: http.BodyHandle) -> str needs { htt
     }
 }
 
-priv fn Remote.follow(r: Remote, mut body: http.BodyHandle, mut ear: mcp_client.Ear) needs { http.Client, Listener } fails { Lost } {
+priv fn Remote.follow(r: Remote, mut body: http.BodyHandle, mut ear: mcp_client.Ear, mut trace: Trace) needs { http.Client, Listener } fails { Lost } {
     let events = http.SseParser.new()
     while !ear.done() {
         let chunk = try { http.Client.read_body(mut body, READ_BYTES)? } catch { err => fail lost(err) }
@@ -202,6 +228,9 @@ priv fn Remote.follow(r: Remote, mut body: http.BodyHandle, mut ear: mcp_client.
         loop {
             let event = try { events.step(chunk.data.view_of(), mut at)? } catch { http.BadReply { .. } => fail Lost.TooLarge { most: http.SSE_DATA_MAX } }
             let .Some(e) = event else { break }
+            trace.last_event = e.id.clone()
+            trace.heard = true
+            if events.retry_ms is .Some(ms) { trace.retry_ms = ms }
             if e.event == "message" && e.data.len() > 0 { r.heed(ear.hear(e.data)) }
         }
         if chunk.done { return }
@@ -219,6 +248,14 @@ priv fn Remote.heed(r: Remote, asides: Vec<mcp_client.Aside>) needs { http.Clien
             },
         }
     }
+}
+
+fn Trace.pause(t: Trace) -> bool {
+    if t.retry_ms > LONGEST_PAUSE_MS { return false }
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(t.retry_ms * 1_000_000)
+    std.sync.WaitFlag.close(move never)
+    true
 }
 
 priv fn lost(err: http.ClientError) -> Lost {

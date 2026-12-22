@@ -8,6 +8,31 @@ const result = (id, value) => ({ jsonrpc: "2.0", id, result: value });
 const failure = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
 const discovered = { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} }, serverInfo: { name: "h", version: "1" } };
 
+const event = (id, message) => `id: ${id}\nretry: 20\ndata: ${message ? JSON.stringify(message) : ""}\n\n`;
+
+const tearing = (resumed) => {
+  let asked;
+  let calls = 0;
+  let returns = 0;
+  const answer = (req, res, m) => {
+    if (req.method === "GET") {
+      returns++;
+      if (req.headers["last-event-id"] !== "e1" || returns > 5) answer.fault = "it came back wrongly";
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).flushHeaders();
+      return setTimeout(() => resumed(res, asked), 20);
+    }
+    if (m.method === "server/discover") return json(res, 404, {});
+    if (m.method === "initialize") return json(res, 200, result(m.id, { protocolVersion: "2025-11-25", capabilities: {}, serverInfo: { name: "h", version: "1" } }));
+    if (m.method === "tools/list") return json(res, 200, result(m.id, { tools: [{ name: "place", inputSchema: schema() }] }));
+    if (m.method !== "tools/call") return res.writeHead(202).end();
+    asked = m.id;
+    if (++calls > 1) answer.fault = "it called the tool again";
+    res.writeHead(200, { "Content-Type": "text/event-stream" }).write(event("e1"));
+    return setTimeout(() => res.destroy(), 50);
+  };
+  return answer;
+};
+
 const hosts = {
   "lost-session": () => {
     let sessions = 0;
@@ -61,6 +86,8 @@ const hosts = {
     answer.fault = "it never said that it gave up";
     return answer;
   },
+  "torn-stream": () => tearing((res, id) => res.write(event(`e2`, result(id, { content: [{ type: "text", text: "after the tear" }] })))),
+  "endless-tears": () => tearing((res) => res.destroy()),
   locked: () => (req, res) => res.writeHead(401, { "WWW-Authenticate": 'Bearer scope="read"' }).end(),
 };
 
@@ -70,6 +97,8 @@ const expected = {
   "slow-bytes": [0, "progress 1.5 half\nok: Zürich"],
   "cut-stream": [1, "the answer never came"],
   silent: [1, /timed? ?out/i],
+  "torn-stream": [0, "ok: after the tear"],
+  "endless-tears": [1, "the answer never came"],
   locked: [1, 'status 401: Bearer scope="read"'],
 };
 

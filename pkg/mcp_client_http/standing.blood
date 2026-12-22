@@ -1,0 +1,39 @@
+namespace mcp_client_http
+
+pub struct Standing {
+    remote: Remote
+    letter: mcp_client.Letter
+}
+
+priv const MOST_EMPTY_VISITS: u64 = 5
+
+pub fn Remote.stand(mut r: Remote, wants: mcp.Interest) -> Standing needs { http.Client, Listener } fails { Lost } {
+    if r.client.agreed().has_handshake() { for uri in wants.uris { let _ = r.ask("resources/subscribe", "{\"uri\":${std.json.encode<str>(uri)}}")? } }
+    let letter = try { r.client.stand(wants)? } catch { mcp_client.NotReady {} => fail Lost.NotReady }
+    let remote = r.clone()
+    remote.timeout.idle_ms = 0
+    Standing { remote, letter }
+}
+
+pub fn Standing.follow(s: Standing) needs { http.Client, Listener } fails { Lost } {
+    let ear = mcp_client.Ear.of(s.letter)
+    let trace = Trace {}
+    let returns = s.remote.client.agreed().has_handshake()
+    let letter = s.letter.clone()
+    let empty: u64 = 0
+    while empty < MOST_EMPTY_VISITS {
+        trace.heard = false
+        let got = s.remote.visit(letter, mut ear, mut trace)?
+        if got.status == 401 || (got.status == 403 && got.challenge.len() > 0) { fail Lost.Unauthorized { status: got.status, challenge: got.challenge.clone() } }
+        match ear.reply {
+            .Error { code, message, data } => fail Lost.Refused { code, message: message.clone(), data: data.clone() },
+            .Nothing => (),
+            _ => return,
+        }
+        if !got.streams { fail Lost.Status { status: got.status, body: got.excerpt.clone() } }
+        if !returns || !trace.pause() { fail Lost.Cut }
+        empty = if trace.heard { 0 } else { empty + 1 }
+        letter = s.remote.client.resume(trace.last_event)
+    }
+    fail Lost.Cut
+}

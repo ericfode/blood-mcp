@@ -45,6 +45,7 @@ pub enum Next {
 @derive(Copy, Eq)
 pub struct NotReady {}
 
+pub const LAST_EVENT_HEADER: str = "Last-Event-ID"
 pub const SESSION_HEADER: str = "Mcp-Session-Id"
 
 pub fn Client.new(name: str, version: str) -> Client { Client { name: name.clone(), version: version.clone() } }
@@ -118,6 +119,28 @@ pub fn Client.answer(c: Client, id: str, result: Option<str>) -> Letter {
 pub fn Client.give_up(c: Client, letter: Letter) -> Option<Letter> {
     if !c.agreed.has_handshake() || !(c.phase is .Ready) || letter.id == 0 { return .None }
     .Some(c.tell("notifications/cancelled", "{\"requestId\":${letter.id}}"))
+}
+
+pub fn Client.stand(mut c: Client, wants: mcp.Interest) -> Letter fails { NotReady } {
+    if !(c.phase is .Ready) { fail NotReady {} }
+    if c.agreed.has_handshake() { return c.resume("") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("notifications")
+    w.begin_object()
+    if wants.tools { w.field_bool("toolsListChanged", true) }
+    if wants.prompts { w.field_bool("promptsListChanged", true) }
+    if wants.resources { w.field_bool("resourcesListChanged", true) }
+    if wants.uris.len() > 0 { w.field<Vec<str>>("resourceSubscriptions", wants.uris) }
+    w.end_object()
+    w.end_object()
+    c.write("subscriptions/listen", w.finish())
+}
+
+pub fn Client.resume(c: Client, last_event: str) -> Letter {
+    let headers = c.old_headers()
+    if last_event.len() > 0 { headers.push((LAST_EVENT_HEADER, last_event.clone())) }
+    Letter { headers, body: "" }
 }
 
 pub fn Client.learn(mut c: Client, tools: Vec<Offer>) {

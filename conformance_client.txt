@@ -10,3 +10,5 @@
 2026-07-28 json-schema-ref-no-deref
 2025-11-25 json-schema-2020-12-preservation
 2026-07-28 json-schema-2020-12-preservation
+2025-11-25 elicitation-sep1034-client-defaults
+2025-11-25 sse-retry
