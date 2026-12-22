@@ -20,7 +20,9 @@ priv fn bytes(encoded: str) -> Vec<u8> { std.enc.base64_decode_vec(encoded, .Sta
 
 priv fn picture() -> mcp.Content { .Image { data: bytes(PIXEL), mime: "image/png" } }
 
-layer Desk: mcp.Tools {
+layer Desk(move server: http.ServerHandle): mcp.Tools needs { mcp.Flights, std.sys.Stdio } {
+    defer http.ServerHandle.release(move server)
+
     fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> {
         [
             plain("test_simple_text", "Answers with text"),
@@ -34,6 +36,9 @@ layer Desk: mcp.Tools {
             mcp.Tool { name: "test_missing_capability", description: "Needs sampling", client_needs: ["sampling"] },
             mcp.Tool { name: "json_schema_2020_12_tool", description: "Keeps every schema word", input_schema: WIDE_SCHEMA },
             mcp.tool<Visit>("visit_region", "Mirrors its argument in a header"),
+            plain("test_tool_with_progress", "Reports three times"),
+            plain("wait_until_left", "Works until the client leaves").takes_long(),
+            plain("stop_server", "Shuts this server down"),
             plain("show_page", "Answers with a page").showing("ui://conformance/page").only_for(.Page),
         ]
     }
@@ -50,6 +55,27 @@ layer Desk: mcp.Tools {
             }),
             "test_error_handling" => mcp.Reply.failure("This tool intentionally returns an error for testing"),
             "visit_region" => call.using<Visit> { v => mcp.Reply.text(v.zone) },
+            "test_tool_with_progress" => {
+                for done in [0u64, 50, 100] {
+                    call.report(done, .Some(100), "step $done")
+                    pause(50)
+                }
+                mcp.Reply.text("reported")
+            },
+            "stop_server" => {
+                server.shutdown()
+                mcp.Reply.text("stopping")
+            },
+            "wait_until_left" => {
+                for _ in 0..200 {
+                    if call.stopped() {
+                        std.sys.Stdio.eprintln("the client left")
+                        return mcp.Reply.text("stopped")
+                    }
+                    pause(20)
+                }
+                mcp.Reply.text("nobody left")
+            },
             _ => mcp.Reply.text("done"),
         }
     }
@@ -105,14 +131,14 @@ layer Script: mcp.Prompts {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Desk, Shelf, Script, mcp_http.Gate.Open } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let given = std.os.args()
         let port = if given.len() > 0 { (try std.num.parse_u64(given[0])).ok() ?? 3000 } else { 3000 }
         let site = mcp_http.Site { server: mcp.Server { name: "blood-mcp-conformance", version: "0.1.0" } }
         try {
             let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: port.to_u16() })?
             defer handle.release()
-            site.serve(move bound, http.WorkerConfig {})?
+            provide { mcp_http.Runway.Live(handle.share()), Desk(handle.share()), Shelf, Script, mcp_http.Gate.Open } { site.serve(move bound, http.WorkerConfig {})? }
             0
         } catch {
             std.sys.IoError { path, .. } => stopped("the socket failed: $path"),
@@ -121,6 +147,12 @@ pub fn main() -> u8 {
             mcp_http.ServeError.TooManyWorkers { limit } => stopped("at most $limit workers run here"),
         }
     }
+}
+
+priv fn pause(ms: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move never)
 }
 
 priv fn stopped(why: str) -> u8 needs { std.sys.Stdio } {

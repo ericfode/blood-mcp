@@ -8,7 +8,7 @@ pub enum ServeError {
 
 priv const ENDPOINT: u32 = 1
 
-pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate } {
+pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate, Runway } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, site.path, ENDPOINT, http.RoutePolicy { max_body: .Some(site.max_body), body_plan: .Worker { max_bytes: .Some(site.max_body) } })?
     }
@@ -16,13 +16,30 @@ pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, mcp.Resour
         if req.route_id() == ENDPOINT { return .Reply(site.answer(req)) }
         .Reply(if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { http.Response.status(404) })
     }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let .Some(taken) = Runway.take(flight.raw()) else { return .Abort }
+        out.push_str(taken.text)
+        if taken.ended { .Done } else if taken.text.len() > 0 { .More } else { .Wait }
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { Runway.leave(meta) }
 }
 
-pub layer Hands(move site: Site): http.WorkerHandler needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(site.answer(req)) }
+pub layer Hands(move site: Site): http.WorkerHandler needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate, Runway } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match site.open(req) {
+            .Said(response) => .Reply(response),
+            .Asked(work) => {
+                if !work.wants_stream() || !takes_events(req) { return .Reply(site.call(work)) }
+                match Runway.launch(meta, work) {
+                    .Some(flight) => .Pull { head: event_head(), flight: http.FlightId.new(flight) },
+                    .None => .Reply(site.call(work)),
+                }
+            },
+        }
+    }
 }
 
-pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.WorkerConfig) needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ServeError } {
+pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.WorkerConfig) needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate, Runway, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ServeError } {
     let made: Result<http.WorkerPool, http.WorkerLimitExceeded> = try http.WorkerPool.new(workers)
     let pool = match move made {
         .Ok(p) => p,
@@ -35,6 +52,8 @@ pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.Worker
     provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, http.WorkerLane.FromPool(pool), Endpoint(site), Hands(site.clone()) } {
         let ended: Option<ServeError> = scope {
             let running = fork { pool.run() }
+            let slow = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..site.slow_calls { slow.push_linear(fork { site.run_slow_calls() }) }
             let how: Option<ServeError> = try {
                 bound.run()?
                 .None
@@ -43,11 +62,25 @@ pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.Worker
                 http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Some(ServeError.BadPath { path: site.path.clone() }),
             }
             pool.close()
+            Runway.close()
             std.tasks.Task.join_ok<()>(move running)
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move slow, { move task => std.tasks.Task.join_ok<()>(move task) })
             how
         }
         if ended is .Some(error) { fail error.clone() }
     }
+}
+
+priv fn Site.run_slow_calls(site: Site) needs { mcp.Tools, Runway } {
+    while Runway.next() is .Some((flight, work)) { Runway.finish(flight, site.server.finish(work, mcp.Tools.call(work.call)).body) }
+}
+
+priv fn event_head() -> http.ResponseHead {
+    let headers = http.ClientHeaders.new()
+    for (name, value) in [("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("X-Accel-Buffering", "no")] {
+        headers.set(name, value) ?? ()
+    }
+    http.ResponseHead { status: 200, headers }
 }
 
 pub fn ServeError.format(e: ServeError) -> str {

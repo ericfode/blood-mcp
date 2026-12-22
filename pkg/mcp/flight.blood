@@ -1,0 +1,142 @@
+namespace mcp
+
+pub shareable service Flights default Flights.None {
+    fn report(flight: u64, done: u64, total: Option<u64>, message: str);
+    fn stopped(flight: u64) -> bool;
+}
+
+pub layer Flights.None: Flights {
+    fn report(_flight: u64, _done: u64, _total: Option<u64>, _message: str) {}
+    fn stopped(_flight: u64) -> bool { false }
+}
+
+pub fn Call.report(call: Call, done: u64, total: Option<u64>, message: str) needs { Flights } { Flights.report(call.flight, done, total, message) }
+
+pub fn Call.stopped(call: Call) -> bool needs { Flights } { Flights.stopped(call.flight) }
+
+pub const MOST_WAITING: u64 = 16_384
+
+@derive(Copy, Eq, Ord, Hash)
+enum Stage { Parked, Running, Done }
+
+@derive(Eq, Ord, Hash)
+struct Flight {
+    id: u64
+    token: str
+    leaving_stops: bool
+    stage: Stage = .Parked
+    last: Option<u64> = .None
+    out: str = ""
+    sent: u64 = 0
+    gone: bool = false
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Board {
+    next: u64 = 1
+    most: u64 = 256
+    flights: Vec<Flight> = []
+    closing: bool = false
+}
+
+@derive(Eq)
+pub struct Taken {
+    pub text: str = ""
+    pub starts: bool = false
+    pub ended: bool = false
+}
+
+pub fn Board.of(most: u64) -> Board { Board { most } }
+
+pub fn Board.len(b: Board) -> u64 { b.flights.len() }
+
+pub fn Board.park(mut b: Board, token: str, leaving_stops: bool) -> Option<u64> {
+    if b.flights.len() >= b.most {
+        let .Some(old) = b.flights.find_index({ f => f.stage is .Parked }) else { return .None }
+        b.drop_at(old)
+    }
+    let id = b.next
+    b.next += 1
+    b.flights.push(Flight { id, token: token.clone(), leaving_stops })
+    .Some(id)
+}
+
+pub fn Board.take(mut b: Board, id: u64, most_bytes: u64) -> Option<Taken> {
+    let .Some(at) = b.find(id) else { return .None }
+    let starts = b.flights[at].stage is .Parked
+    if starts { b.flights[at].stage = .Running }
+    let from = b.flights[at].sent
+    let whole = b.flights[at].out.len()
+    let to = std.text.floor_char_boundary(b.flights[at].out, std.num.min(whole, from + std.num.max(most_bytes, 4)))
+    let text = b.flights[at].out[from..to].clone()
+    if to < whole {
+        b.flights[at].sent = to
+        return .Some(Taken { text, starts })
+    }
+    let ended = b.flights[at].stage is .Done
+    b.flights[at].out = ""
+    b.flights[at].sent = 0
+    if ended { b.drop_at(at) }
+    .Some(Taken { text, starts, ended })
+}
+
+pub fn Board.report(mut b: Board, id: u64, done: u64, total: Option<u64>, message: str) -> bool {
+    let .Some(at) = b.find(id) else { return false }
+    let f = b.flights[at].clone()
+    let grows = match f.last { .Some(last) => done > last, .None => true }
+    if f.token.len() == 0 || f.gone || !grows || !(f.stage is .Running) || f.out.len() - f.sent > MOST_WAITING { return false }
+    b.flights[at].last = .Some(done)
+    b.flights[at].out.push(frame(progress(f.token, done, total, message)))
+    true
+}
+
+pub fn Board.finish(mut b: Board, id: u64, body: str) -> bool {
+    let .Some(at) = b.find(id) else { return false }
+    if !(b.flights[at].stage is .Running) { return false }
+    if b.flights[at].gone {
+        b.drop_at(at)
+        return false
+    }
+    b.flights[at].stage = .Done
+    b.flights[at].out.push(frame(body))
+    true
+}
+
+pub fn Board.leave(mut b: Board, id: u64) {
+    let .Some(at) = b.find(id) else { return }
+    if !(b.flights[at].stage is .Running) {
+        b.drop_at(at)
+        return
+    }
+    b.flights[at].gone = true
+    b.flights[at].out = ""
+    b.flights[at].sent = 0
+}
+
+pub fn Board.close(mut b: Board) { b.closing = true }
+
+pub fn Board.stopped(b: Board, id: u64) -> bool {
+    match b.find(id) { .Some(at) => b.closing || b.flights[at].gone && b.flights[at].leaving_stops, .None => false }
+}
+
+pub fn frame(json: str) -> str { "event: message\ndata: ${json.replace("\r", " ").replace("\n", " ")}\n\n" }
+
+priv fn Board.find(b: Board, id: u64) -> Option<u64> { b.flights.find_index({ f => f.id == id }) }
+
+priv fn Board.drop_at(mut b: Board, at: u64) { let _ = try b.flights.remove(at) }
+
+priv fn progress(token: str, done: u64, total: Option<u64>, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "notifications/progress")
+    w.key("params")
+    w.begin_object()
+    put_raw(mut w, "progressToken", token)
+    w.field_u64("progress", done)
+    w.field_opt<u64>("total", total)
+    put_text(mut w, "message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

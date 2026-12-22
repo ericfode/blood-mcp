@@ -1,0 +1,142 @@
+namespace mcp.flight_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, ReportsAnyValue, ForgetsWhoLeft }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act {
+    Take { most: u64 }
+    Report { done: u64 }
+    Finish
+    Leave
+}
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    pub board: mcp.Board
+    pub flight: u64
+    pub heard: str = ""
+    pub runs: u64 = 0
+    pub finished: bool = false
+    pub ended: bool = false
+    pub left: bool = false
+}
+
+@derive(Copy)
+priv struct Trip { priv bug: Bug }
+
+priv const ANSWER: str = "{\"answer\":1}"
+
+impl verify.Named<Act> for Trip {
+    fn action_name(m: Trip, a: Act) -> str {
+        match a { .Take { .. } => "take", .Report { .. } => "report", .Finish => "finish", .Leave => "leave" }
+    }
+}
+
+impl verify.Model<World, Act> for Trip {
+    fn init(m: Trip, mut out: Vec<World>) {
+        let board = mcp.Board.of(2)
+        let flight = board.park("\"t\"", true) ?? 0
+        out.push(World { board, flight })
+    }
+
+    fn actions(m: Trip, s: World, mut out: Vec<Act>) {
+        if !s.ended && !s.left {
+            out.push(.Take { most: 100 })
+            out.push(.Take { most: 1_000 })
+            out.push(.Leave)
+        }
+        if s.runs > 0 { for done in 1u64..4 { out.push(.Report { done }) } }
+        if s.runs > 0 && !s.finished { out.push(.Finish) }
+    }
+
+    fn step(m: Trip, s: World, a: Act) -> Option<World> {
+        let w = s.clone()
+        match a {
+            .Take { most } => {
+                let .Some(t) = w.board.take(w.flight, most) else { return .None }
+                w.heard.push(t.text)
+                if t.starts { w.runs += 1 }
+                if t.ended { w.ended = true }
+            },
+            .Report { done } => {
+                if m.bug is .None || m.bug is .ForgetsWhoLeft {
+                    let _ = w.board.report(w.flight, done, .Some(3), "")
+                } else if w.heard.len() < 600 && !w.left && !w.ended {
+                    w.heard.push(mcp.frame("{\"method\":\"notifications/progress\",\"params\":{\"progress\":$done,"))
+                }
+            },
+            .Finish => {
+                let _ = w.board.finish(w.flight, ANSWER)
+                w.finished = true
+            },
+            .Leave => {
+                if !(m.bug is .ForgetsWhoLeft) { w.board.leave(w.flight) }
+                w.left = true
+            },
+        }
+        if w == s { .None } else { .Some(w) }
+    }
+
+    fn check(m: Trip, s: World, mut out: Vec<verify.FailureId>) {
+        let answers = s.heard.split(ANSWER).len() - 1
+        if s.runs > 1 { out.push(verify.FailureId.invariant("runs_once", .Custom("run"))) }
+        if answers > 1 || (s.ended && answers != 1) { out.push(verify.FailureId.invariant("one_answer", .Custom("answer"))) }
+        if answers == 1 && s.ended && !s.heard.ends_with(mcp.frame(ANSWER)) { out.push(verify.FailureId.invariant("answer_is_last", .Custom("answer"))) }
+        if answers == 1 && s.heard.split(ANSWER)[1].contains("progress") { out.push(verify.FailureId.invariant("answer_is_last", .Custom("answer"))) }
+        let last: u64 = 0
+        for value in 1u64..4 {
+            let at = (try std.text.find(s.heard, "\"progress\":$value,")).ok()
+            let again = s.heard.split("\"progress\":$value,").len() > 2
+            for smaller in 1..value {
+                let before = (try std.text.rfind(s.heard, "\"progress\":$smaller,")).ok()
+                if at is .Some(x) && before is .Some(y) && y > x { last = 9 }
+            }
+            if again { last = 9 }
+        }
+        if last == 9 { out.push(verify.FailureId.invariant("progress_grows", .Custom("progress"))) }
+        if s.left && !s.finished && s.runs > 0 && !s.board.stopped(s.flight) { out.push(verify.FailureId.invariant("tool_hears_the_client_left", .Custom("stop"))) }
+        if (s.left || s.ended) && (s.finished || s.runs == 0) && s.board.len() > 0 { out.push(verify.FailureId.invariant("nothing_kept", .Custom("leak"))) }
+    }
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> { verify.spec<Trip, World, Act>(Trip { bug }).try_explore(.{ name: "flight" }).verdict }
+
+test "a call answers once and last, its progress grows, and nothing is kept when it is over" { explored(.None).assert_proved() }
+
+test "a server that breaks one of these rules is caught" {
+    for bug in [Bug.ReportsAnyValue, Bug.ForgetsWhoLeft] { assert explored(bug) is .Violated { .. } }
+}
+
+test "a full board gives up the oldest call that never started" {
+    let b = mcp.Board.of(2)
+    let first = b.park("", false) ?? 0
+    let _ = b.take(first, 100)
+    let second = b.park("", false) ?? 0
+    let third = b.park("", false) ?? 0
+    assert b.take(second, 100) is .None
+    let _ = b.take(third, 100)
+    assert b.park("", false) is .None
+}
+
+test "a client that reads slowly loses progress, never the answer" {
+    let b = mcp.Board.of(1)
+    let id = b.park("1", false) ?? 0
+    let _ = b.take(id, 100)
+    for done in 1u64..1_000 { let _ = b.report(id, done, .None, "still going") }
+    assert b.finish(id, "{\"text\":\"a\\nb\",\n\"n\":1}")
+    let t = b.take(id, 1_000_000) ?? mcp.Taken {}
+    assert t.ended
+    assert t.text.len() < mcp.MOST_WAITING + 300
+    assert t.text.ends_with("data: {\"text\":\"a\\nb\", \"n\":1}\n\n")
+}
+
+test "a closing server stops every call, also one whose client would keep it" {
+    let b = mcp.Board.of(1)
+    let id = b.park("", false) ?? 0
+    let _ = b.take(id, 100)
+    b.leave(id)
+    assert !b.stopped(id)
+    b.close()
+    assert b.stopped(id)
+}
