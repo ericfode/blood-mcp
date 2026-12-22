@@ -3,13 +3,13 @@
 Model Context Protocol servers for [Blood](https://github.com/anomalyco/blood) 0.0.19: tools over streamable HTTP, with input schemas made from Blood types. One endpoint serves the 2026-07-28 protocol and the three before it (2025-11-25, 2025-06-18, 2025-03-26).
 
 ```sh
-blood pkg add github:ericfode/blood-mcp@v0.1.0 --path pkg/mcp
+blood pkg add https://github.com/ericfode/blood-mcp --rev <commit> --path pkg/mcp
 ```
 
-`pkg/mcp` is the protocol and needs no capability. To serve it over HTTP, add `pkg/mcp_http` the same way, with `http` as a direct dependency:
+Pin a full commit of `main`; there are no tags. `pkg/mcp` is the protocol and needs no capability. To serve it over HTTP, add `pkg/mcp_http` the same way, with `http` as a direct dependency:
 
 ```
-Dep { name: "mcp_http", source: .Git { url: "https://github.com/ericfode/blood-mcp", tag: "v0.1.0", path: "pkg/mcp_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "mcp_http", source: .Git { url: "https://github.com/ericfode/blood-mcp", rev: "<commit>", path: "pkg/mcp_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 
 grants: [
