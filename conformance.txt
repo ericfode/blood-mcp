@@ -40,3 +40,5 @@
 2025-11-25 prompts-get-with-args
 2025-11-25 prompts-get-embedded-resource
 2025-11-25 prompts-get-with-image
+2026-07-28 tools-call-with-progress
+2025-11-25 tools-call-with-progress

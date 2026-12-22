@@ -1,0 +1,74 @@
+namespace mcp_http
+
+pub const MOST_CALLS: u64 = 256
+priv const BYTES_A_TURN: u64 = 49_152
+
+pub shareable service Runway default Runway.None {
+    fn launch(meta: http.RequestMeta, work: mcp.Work) -> Option<u64>;
+    fn take(flight: u64) -> Option<mcp.Taken>;
+    fn leave(meta: http.RequestMeta);
+    fn next() -> Option<(u64, mcp.Work)>;
+    fn finish(flight: u64, body: str);
+    fn close();
+}
+
+pub layer Runway.None: Runway {
+    fn launch(_meta: http.RequestMeta, _work: mcp.Work) -> Option<u64> { .None }
+    fn take(_flight: u64) -> Option<mcp.Taken> { .None }
+    fn leave(_meta: http.RequestMeta) {}
+    fn next() -> Option<(u64, mcp.Work)> { .None }
+    fn finish(_flight: u64, _body: str) {}
+    fn close() {}
+}
+
+priv struct Trip { priv conn: http.ConnId, priv request: u64, priv flight: u64, priv work: Option<mcp.Work> }
+
+priv struct Deck { priv board: mcp.Board, priv trips: Vec<Trip> }
+
+pub layer Runway.Live(move handle: http.ServerHandle): Runway, mcp.Flights {
+    let deck: std.sync.Mutex<Deck> = std.sync.Mutex.new(Deck { board: mcp.Board.of(MOST_CALLS), trips: [] })
+    let ready: std.sync.Channel<(u64, mcp.Work)> = std.sync.Channel.new<(u64, mcp.Work)>(0)
+    defer release_queue(move ready)
+    defer http.ServerHandle.release(move handle)
+
+    fn launch(meta: http.RequestMeta, work: mcp.Work) -> Option<u64> {
+        deck.with { mut d =>
+            let .Some(flight) = d.board.park(work.token(), work.leaving_stops()) else { return .None }
+            d.trips.push(Trip { conn: meta.conn_id, request: meta.request_id, flight, work: .Some(work.clone().aboard(flight)) })
+            .Some(flight)
+        }
+    }
+    fn take(flight: u64) -> Option<mcp.Taken> {
+        let (taken, work) = deck.with { mut d => d.take(flight) }
+        if move work is .Some(w) { let _ = ready.try_send((flight, w)) }
+        taken
+    }
+    fn leave(meta: http.RequestMeta) {
+        deck.with { mut d =>
+            let .Some(at) = d.trips.find_index({ t => t.conn == meta.conn_id && t.request == meta.request_id }) else { return }
+            d.board.leave(d.trips[at].flight)
+            let _ = try d.trips.remove(at)
+        }
+    }
+    fn next() -> Option<(u64, mcp.Work)> { (try ready.recv()).ok() }
+    fn finish(flight: u64, body: str) { if deck.with({ mut d => d.board.finish(flight, body) }) { handle.wake() } }
+    fn close() {
+        deck.with { mut d => d.board.close() }
+        ready.close()
+    }
+    fn report(flight: u64, done: u64, total: Option<u64>, message: str) {
+        if deck.with({ mut d => d.board.report(flight, done, total, message) }) { handle.wake() }
+    }
+    fn stopped(flight: u64) -> bool { deck.with { d => d.board.stopped(flight) } }
+}
+
+priv fn Deck.take(mut d: Deck, flight: u64) -> (Option<mcp.Taken>, Option<mcp.Work>) {
+    let taken = d.board.take(flight, BYTES_A_TURN)
+    let work: Option<mcp.Work> = .None
+    if taken is .Some(t) && t.starts {
+        if d.trips.find_index({ t => t.flight == flight }) is .Some(at) { work = std.mem.replace<Option<mcp.Work>>(mut d.trips[at].work, .None) }
+    }
+    (taken, work)
+}
+
+priv fn release_queue(move ready: std.sync.Channel<(u64, mcp.Work)>) { std.sync.Channel.release(move ready) }

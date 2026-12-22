@@ -38,10 +38,12 @@ layer Desk: mcp.Tools {
 }
 
 pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Desk, mcp.Resources.None, mcp.Prompts.None, mcp_http.Gate.Open } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port: 3000 })?
         defer handle.release()
-        mcp_http.Site { server: mcp.Server { name: "desk", version: "1.0.0" } }.serve(move bound, http.WorkerConfig {})?
+        provide { mcp_http.Runway.Live(handle.share()), Desk, mcp.Resources.None, mcp.Prompts.None, mcp_http.Gate.Open } {
+            mcp_http.Site { server: mcp.Server { name: "desk", version: "1.0.0" } }.serve(move bound, http.WorkerConfig {})?
+        }
     }
 }
 ```
@@ -53,6 +55,9 @@ pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
 | `mcp.tool<I>(name, description)` | a tool whose input schema comes from `I`; then `.returning<O>()`, `.reads()`, `.requiring(scope)` |
 | `call.using<I> { input => .. }` | reads the arguments, or answers with a tool failure that says what does not fit |
 | `mcp.Reply` | `text`, `data`, `failure`, `with`, `with_data` |
+| `call.report(done, total, message)` | progress for a client that asked for it; the layer then says `needs { mcp.Flights }` |
+| `call.stopped()` | whether to stop work, because the client left or the server is closing; a long tool asks it now and then |
+| `Tool.takes_long()` | answers as a stream, so that a client that leaves is noticed even when it did not ask for progress |
 | `mcp.fold(json, budget)`, `Reply.compact` | JSON cut to a number of bytes: small fields and first rows stay, and the rest is counted; add the whole value for a page with `.with_data` |
 | `mcp.Resources` | `list`, `templates` and `read`; use `mcp.Resources.None` for a server without them |
 | `mcp.Template` | an address with values, such as `row://{table}/{id}`; `{+path}` also takes `/`, `?` and `#` |
@@ -64,6 +69,7 @@ pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
 | `mcp.audit(caller)` | what does not fit together, such as a tool that shows a missing page; call it in a test |
 | `mcp_http.Site.serve` | a whole server on a bound socket |
 | `mcp_http.Site.answer` | one request to one response, for a server that has its own routes |
+| `mcp_http.Runway.Live(handle)` | carries slow calls and gives tools `mcp.Flights`; `Runway.None` with `mcp.Flights.None` answers every call at once |
 | `mcp_http.Gate` | decides who the caller is from the request; `Gate.Open` lets everyone in |
 | `mcp.Server.receive` | the protocol without HTTP: caller, body and a header lookup in, status and body out |
 
@@ -73,6 +79,8 @@ A template value is decoded, so it can hold `/` and `..`: check it before you us
 
 A field renamed for `std.Json` needs the same `rename` in `@mcp.Schema`. A browser page may call the server only from this machine or from an address in `Site.origins`.
 
-Not here yet: progress and cancellation, sessions and notifications, and a client.
+Slow calls run on `Site.slow_calls` tasks of their own, four by default. Only a 2026-07-28 client that leaves stops its call: older versions say that a lost connection is no cancellation.
+
+Not here yet: sessions and notifications, and a client.
 
 `bash gate.sh` runs the tests, the protocol model, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` from the official MCP conformance suite, and a page against the host library of `@modelcontextprotocol/ext-apps`.

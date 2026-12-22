@@ -25,6 +25,7 @@ pub struct Tool {
     pub client_needs: Vec<str> = []
     pub page: str = ""
     pub audience: Audience = .Both
+    pub slow: bool = false
     pub meta: str = ""
 }
 
@@ -35,6 +36,7 @@ pub struct Call {
     pub version: Version = LATEST
     pub client: str = ""
     pub capabilities: str = "{}"
+    pub flight: u64 = 0
 }
 
 pub enum Content {
@@ -76,6 +78,8 @@ pub fn Tool.returning<O: Schema>(move t: Tool) -> Tool { Tool { output_schema: o
 pub fn Tool.reads(move t: Tool) -> Tool { Tool { hints: Hints { read_only: .Some(true), open_world: .Some(false) }, ..t } }
 
 pub fn Tool.requiring(move t: Tool, scope: str) -> Tool { Tool { scope: scope.clone(), ..t } }
+
+pub fn Tool.takes_long(move t: Tool) -> Tool { Tool { slow: true, ..t } }
 
 pub fn Caller.holds(c: Caller, scope: str) -> bool { scope.len() == 0 || c.scopes.contains(scope) }
 

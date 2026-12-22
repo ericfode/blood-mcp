@@ -25,6 +25,18 @@ pub struct Answer {
     pub challenge: str = ""
 }
 
+pub struct Work {
+    pub call: Call
+    id: jsonrpc.Id
+    token: str = ""
+    slow: bool = false
+}
+
+pub enum Opened {
+    Answered { answer: Answer }
+    Ready { work: Work }
+}
+
 priv struct Fault {
     priv status: u16
     priv error: jsonrpc.RpcError
@@ -38,17 +50,39 @@ priv struct Asked {
 }
 
 pub fn Server.receive(s: Server, caller: Caller, body: [u8], header: str -> Option<str>) -> Answer needs { Tools, Resources, Prompts } {
+    s.settle(s.open(caller, body, header))
+}
+
+pub fn Server.open(s: Server, caller: Caller, body: [u8], header: str -> Option<str>) -> Opened needs { Tools, Resources, Prompts } {
     let incoming: Result<jsonrpc.Incoming, jsonrpc.Error> = try jsonrpc.parse_incoming_bytes(body)
     match incoming {
-        .Err(e) => refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.new(e.code, e.message.clone()) }),
-        .Ok(parsed) => match parsed {
-            .Single { item } => {
-                if item is .Invalid { .. } && (try jsonrpc.parse_response_bytes(body)).is_ok() { return Answer { status: 202 } }
-                s.receive_one(caller, item, header)
-            },
-            .Batch { items } => s.receive_batch(caller, items, header),
+        .Err(e) => .Answered(refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.new(e.code, e.message.clone()) })),
+        .Ok(.Single { item }) => {
+            if item is .Invalid { .. } && (try jsonrpc.parse_response_bytes(body)).is_ok() { return .Answered(Answer { status: 202 }) }
+            s.open_one(caller, item, header)
         },
+        .Ok(.Batch { items }) => .Answered(s.receive_batch(caller, items, header)),
     }
+}
+
+pub fn Server.finish(s: Server, work: Work, reply: Reply) -> Answer {
+    let done: Result<str, std.json.Bad> = try s.written(reply, work.call.version)
+    match done {
+        .Ok(result) => answered(work.id, result),
+        .Err(_) => refused(work.id, Fault { status: 500, error: jsonrpc.RpcError.internal_error("The tool reply holds broken JSON") }),
+    }
+}
+
+pub fn Work.wants_stream(w: Work) -> bool { w.slow || w.token.len() > 0 }
+
+pub fn Work.aboard(move w: Work, flight: u64) -> Work { Work { call: Call { flight, ..w.call }, id: w.id, token: w.token, slow: w.slow } }
+
+pub fn Work.token(w: Work) -> str { w.token.clone() }
+
+pub fn Work.leaving_stops(w: Work) -> bool { !w.call.version.has_handshake() }
+
+priv fn Server.settle(s: Server, move opened: Opened) -> Answer needs { Tools } {
+    match move opened { .Answered(answer) => answer, .Ready(work) => s.finish(work, Tools.call(work.call)) }
 }
 
 priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.IncomingItem>, header: str -> Option<str>) -> Answer needs { Tools, Resources, Prompts } {
@@ -58,7 +92,7 @@ priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.Incom
     }
     let out = ""
     for item in items {
-        let one = s.receive_one(caller, item, header)
+        let one = s.settle(s.open_one(caller, item, header))
         if one.body.len() == 0 { continue }
         out.push(if out.len() == 0 { "[" } else { "," })
         out.push(one.body)
@@ -68,20 +102,21 @@ priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.Incom
     Answer { status: 200, body: out }
 }
 
-priv fn Server.receive_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, header: str -> Option<str>) -> Answer needs { Tools, Resources, Prompts } {
+priv fn Server.open_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, header: str -> Option<str>) -> Opened needs { Tools, Resources, Prompts } {
     match item {
-        .Invalid { id, error } => refused(id, Fault { status: 400, error: error.clone() }),
-        .Notification { .. } => Answer { status: 202 },
+        .Invalid { id, error } => .Answered(refused(id, Fault { status: 400, error: error.clone() })),
+        .Notification { .. } => .Answered(Answer { status: 202 }),
         .Request { request } => {
             if request.id is .Null {
-                return refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.invalid_request_msg("A request id must not be null") })
+                return .Answered(refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.invalid_request_msg("A request id must not be null") }))
             }
             let params = match request.params { .Some(p) => p.clone(), .None => "{}" }
-            let done: Result<str, Fault> = try s.serve(caller, request.method, params, header)
-            match done {
-                .Ok(result) => answered(request.id, result),
-                .Err(fault) => refused(request.id, fault),
+            if request.method == "tools/call" {
+                let ready: Result<Work, Fault> = try s.tool_ready(caller, request.id, params, header)
+                return match move ready { .Ok(work) => .Ready(work), .Err(fault) => .Answered(refused(request.id, fault)) }
             }
+            let done: Result<str, Fault> = try s.serve(caller, request.method, params, header)
+            .Answered(match done { .Ok(result) => answered(request.id, result), .Err(fault) => refused(request.id, fault) })
         },
     }
 }
@@ -94,7 +129,6 @@ priv fn Server.serve(s: Server, sender: Caller, method: str, params: str, header
             "initialize" => s.initialized(params),
             "ping" => "{}",
             "tools/list" => s.tools_listed(caller, asked.version)?,
-            "tools/call" => s.tool_called(caller, asked, params, header)?,
             "resources/list" => s.resources_listed(caller, asked.version)?,
             "resources/templates/list" => s.templates_listed(caller, asked.version)?,
             "resources/read" => s.resource_read(caller, asked.version, params)?,
@@ -106,7 +140,6 @@ priv fn Server.serve(s: Server, sender: Caller, method: str, params: str, header
         match method {
             "server/discover" => s.discovered(),
             "tools/list" => s.tools_listed(caller, asked.version)?,
-            "tools/call" => s.tool_called(caller, asked, params, header)?,
             "resources/list" => s.resources_listed(caller, asked.version)?,
             "resources/templates/list" => s.templates_listed(caller, asked.version)?,
             "resources/read" => s.resource_read(caller, asked.version, params)?,
@@ -290,7 +323,9 @@ priv fn Server.cacheable(s: Server, version: Version, name: str, fill: (mut std.
     w.finish()
 }
 
-priv fn Server.tool_called(s: Server, caller: Caller, asked: Asked, params: str, header: str -> Option<str>) -> str needs { Tools } fails { Fault } {
+priv fn Server.tool_ready(s: Server, sender: Caller, id: jsonrpc.Id, params: str, header: str -> Option<str>) -> Work needs { Tools } fails { Fault } {
+    let asked = read_terms("tools/call", params, header)?
+    let caller = placed(sender, params)
     let .Some(name) = text_field(params, "name") else { fail bad_params("params needs name") }
     let listed = Tools.list(caller)
     let .Some(at) = listed.find_index({ t => t.name == name }) else { fail bad_params("Unknown tool: $name") }
@@ -304,17 +339,16 @@ priv fn Server.tool_called(s: Server, caller: Caller, asked: Asked, params: str,
         expect_params(tool.input_schema, arguments, header)?
         expect_capabilities(tool.client_needs, asked.capabilities)?
     }
-    let reply = Tools.call(Call {
-        tool: name,
-        arguments,
-        caller: caller.clone(),
-        version: asked.version,
-        client: asked.client.clone(),
-        capabilities: asked.capabilities.clone(),
-    })
-    try { s.written(reply, asked.version)? } catch {
-        std.json.Bad { .. } => fail Fault { status: 500, error: jsonrpc.RpcError.internal_error("The tool reply holds broken JSON") },
-    }
+    let call = Call { tool: name, arguments, caller, version: asked.version, client: asked.client, capabilities: asked.capabilities }
+    Work { call, id: id.clone(), token: progress_token(params) ?? "", slow: tool.slow }
+}
+
+priv fn progress_token(params: str) -> Option<str> {
+    try {
+        let .Some(meta) = std.json.Cursor.new(params).opt_field("_meta")? else { return .None }
+        let .Some(token) = meta.opt_field("progressToken")? else { return .None }
+        match token.kind()? { .Str | .Number => (try std.bytes.to_str(token.raw()?)).ok(), _ => .None }
+    } catch { std.json.Bad { .. } => .None }
 }
 
 priv fn expect_params(input_schema: str, arguments: str, header: str -> Option<str>) fails { Fault } {
