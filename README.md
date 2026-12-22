@@ -69,7 +69,8 @@ pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
 | `mcp.audit(caller)` | what does not fit together, such as a tool that shows a missing page; call it in a test |
 | `mcp_http.Site.serve` | a whole server on a bound socket |
 | `mcp_http.Site.answer` | one request to one response, for a server that has its own routes |
-| `mcp_http.Runway.Live(handle)` | carries slow calls and gives tools `mcp.Flights`; `Runway.None` with `mcp.Flights.None` answers every call at once |
+| `mcp.Changes.announce(change)` | tells every client that asked: `.Tools`, `.Prompts`, `.Resources`, or `.Resource(uri)`; set `announces: true` in `mcp.Server` |
+| `mcp_http.Runway.Live(handle)` | carries slow calls and standing streams, and gives `mcp.Flights` and `mcp.Changes`; `Runway.None` with `mcp.Flights.None` answers every call at once |
 | `mcp_http.Gate` | decides who the caller is from the request; `Gate.Open` lets everyone in |
 | `mcp.Server.receive` | the protocol without HTTP: caller, body and a header lookup in, status and body out |
 
@@ -80,6 +81,10 @@ A template value is decoded, so it can hold `/` and `..`: check it before you us
 A field renamed for `std.Json` needs the same `rename` in `@mcp.Schema`. A browser page may call the server only from this machine or from an address in `Site.origins`.
 
 Slow calls run on `Site.slow_calls` tasks of their own, four by default. Only a 2026-07-28 client that leaves stops its call: older versions say that a lost connection is no cancellation.
+
+A server with `announces: true` keeps standing streams. A 2026-07-28 client opens one with `subscriptions/listen`. An older client gets a session when it opens, watches resources with `resources/subscribe` and reads its stream with GET. Changes that come while an older client is away wait for it, one for each thing that changed. Sessions live in the memory of one process: after a restart, or when more than 1,024 clients are known, an old session is answered with 404 and the client opens a new one. Without `announces` the server keeps nothing between requests.
+
+Quiet streams carry an empty comment every `Site.beat_ms`, 20 seconds by default, so that proxies and clients do not give up on them.
 
 ## Client
 
@@ -109,6 +114,6 @@ priv fn add(url: str) -> str needs { http.Client } fails { mcp_client_http.Lost 
 
 Provide `http.Client.Bearer` around it for a token. `Lost.Unauthorized` holds the server's challenge. The timeouts are `Remote.timeout`: a call may take any time, but not stay silent for more than 60 seconds. One `Remote` makes one call at a time.
 
-Not here yet: change notifications, a server's own sessions, and the standing stream on which an older server may ask its client something outside a call.
+Not here yet: the client does not read a standing stream, neither for changes nor for an older server that asks its client something outside a call. A cut stream is not resumed.
 
-`bash gate.sh` runs the tests, the protocol models, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` and `conformance_client.txt` from the official MCP conformance suite, the client against servers that lose a session or cut a stream, and a page against the host library of `@modelcontextprotocol/ext-apps`.
+`bash gate.sh` runs the tests, the protocol models, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` and `conformance_client.txt` from the official MCP conformance suite, the client against servers that lose a session or cut a stream, the official client on standing streams, and a page against the host library of `@modelcontextprotocol/ext-apps`.

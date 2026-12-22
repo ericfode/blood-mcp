@@ -51,3 +51,13 @@ test "only POST is served" {
         assert http.call_exchange(http.TestReq.get("/other")).status == 404
     }
 }
+
+test "a server that announces changes asks for a session on its standing stream" {
+    let announcing = Site { server: mcp.Server { name: "clock", version: "1", announces: true } }
+    provide { Clock, mcp.Resources.None, mcp.Prompts.None, Runway.None, Gate.Open, Endpoint(announcing) } {
+        assert http.call_exchange(http.TestReq.get("/mcp")).status == 400
+        assert http.call_exchange(http.TestReq.get("/mcp").header("Mcp-Session-Id", "gone")).status == 406
+        assert http.call_exchange(http.TestReq.get("/mcp").header("Mcp-Session-Id", "gone").header("Accept", "text/event-stream")).status == 404
+        assert http.call_exchange(http.TestReq.get("/mcp").header("Origin", "https://evil.example")).status == 403
+    }
+}

@@ -1,6 +1,8 @@
 namespace mcp_http
 
 pub const MOST_CALLS: u64 = 256
+pub const MOST_LISTENERS: u64 = 1_024
+priv const STANDING: u64 = 1 << 62
 priv const BYTES_A_TURN: u64 = 49_152
 
 pub shareable service Runway default Runway.None {
@@ -9,6 +11,13 @@ pub shareable service Runway default Runway.None {
     fn leave(meta: http.RequestMeta);
     fn next() -> Option<(u64, mcp.Work)>;
     fn finish(flight: u64, body: str);
+    fn listen(meta: http.RequestMeta, request: str, interest: mcp.Interest) -> Option<u64>;
+    fn admit(owner: str, interest: mcp.Interest) -> Option<str>;
+    fn knows(session: str, owner: str) -> bool;
+    fn watch(session: str, owner: str, uri: str, on: bool) -> bool;
+    fn join(meta: http.RequestMeta, session: str, owner: str) -> Option<u64>;
+    fn dismiss(session: str, owner: str) -> bool;
+    fn beat();
     fn close();
 }
 
@@ -18,15 +27,22 @@ pub layer Runway.None: Runway {
     fn leave(_meta: http.RequestMeta) {}
     fn next() -> Option<(u64, mcp.Work)> { .None }
     fn finish(_flight: u64, _body: str) {}
+    fn listen(_meta: http.RequestMeta, _request: str, _interest: mcp.Interest) -> Option<u64> { .None }
+    fn admit(_owner: str, _interest: mcp.Interest) -> Option<str> { .None }
+    fn knows(_session: str, _owner: str) -> bool { false }
+    fn watch(_session: str, _owner: str, _uri: str, _on: bool) -> bool { false }
+    fn join(_meta: http.RequestMeta, _session: str, _owner: str) -> Option<u64> { .None }
+    fn dismiss(_session: str, _owner: str) -> bool { false }
+    fn beat() {}
     fn close() {}
 }
 
 priv struct Trip { priv conn: http.ConnId, priv request: u64, priv flight: u64, priv work: Option<mcp.Work> }
 
-priv struct Deck { priv board: mcp.Board, priv trips: Vec<Trip> }
+priv struct Deck { priv board: mcp.Board, priv crowd: mcp.Crowd, priv trips: Vec<Trip> }
 
-pub layer Runway.Live(move handle: http.ServerHandle): Runway, mcp.Flights {
-    let deck: std.sync.Mutex<Deck> = std.sync.Mutex.new(Deck { board: mcp.Board.of(MOST_CALLS), trips: [] })
+pub layer Runway.Live(move handle: http.ServerHandle): Runway, mcp.Flights, mcp.Changes needs { std.sys.Random } {
+    let deck: std.sync.Mutex<Deck> = std.sync.Mutex.new(Deck { board: mcp.Board.of(MOST_CALLS), crowd: mcp.Crowd.of(MOST_LISTENERS), trips: [] })
     let ready: std.sync.Channel<(u64, mcp.Work)> = std.sync.Channel.new<(u64, mcp.Work)>(0)
     defer release_queue(move ready)
     defer http.ServerHandle.release(move handle)
@@ -39,30 +55,85 @@ pub layer Runway.Live(move handle: http.ServerHandle): Runway, mcp.Flights {
         }
     }
     fn take(flight: u64) -> Option<mcp.Taken> {
-        let (taken, work) = deck.with { mut d => d.take(flight) }
+        let stopping = handle.is_stopping()
+        let (taken, work) = deck.with { mut d =>
+            if stopping { d.close() }
+            d.take(flight)
+        }
         if move work is .Some(w) { let _ = ready.try_send((flight, w)) }
         taken
     }
     fn leave(meta: http.RequestMeta) {
         deck.with { mut d =>
             let .Some(at) = d.trips.find_index({ t => t.conn == meta.conn_id && t.request == meta.request_id }) else { return }
-            d.board.leave(d.trips[at].flight)
+            let flight = d.trips[at].flight
+            if flight >= STANDING { d.crowd.leave(flight - STANDING) } else { d.board.leave(flight) }
             let _ = try d.trips.remove(at)
         }
     }
     fn next() -> Option<(u64, mcp.Work)> { (try ready.recv()).ok() }
     fn finish(flight: u64, body: str) { if deck.with({ mut d => d.board.finish(flight, body) }) { handle.wake() } }
+    fn listen(meta: http.RequestMeta, request: str, interest: mcp.Interest) -> Option<u64> {
+        deck.with { mut d =>
+            let .Some(stream) = d.crowd.listen(request, interest) else { return .None }
+            .Some(d.seat(meta, stream))
+        }
+    }
+    fn admit(owner: str, interest: mcp.Interest) -> Option<str> {
+        let .Some(session) = fresh_session() else { return .None }
+        if deck.with({ mut d => d.crowd.admit(session, owner, interest) }) { .Some(session) } else { .None }
+    }
+    fn knows(session: str, owner: str) -> bool { deck.with { mut d => d.crowd.knows(session, owner) } }
+    fn watch(session: str, owner: str, uri: str, on: bool) -> bool { deck.with { mut d => d.crowd.watch(session, owner, uri, on) } }
+    fn join(meta: http.RequestMeta, session: str, owner: str) -> Option<u64> {
+        let joined = deck.with { mut d =>
+            let .Some(stream) = d.crowd.join(session, owner) else { return .None }
+            .Some(d.seat(meta, stream))
+        }
+        handle.wake()
+        joined
+    }
+    fn dismiss(session: str, owner: str) -> bool {
+        let gone = deck.with { mut d => d.crowd.dismiss(session, owner) }
+        if gone { handle.wake() }
+        gone
+    }
+    fn beat() { if deck.with({ mut d => d.beat() }) { handle.wake() } }
+    fn announce(change: mcp.Change) { if deck.with({ mut d => d.crowd.announce(change) }) { handle.wake() } }
     fn close() {
-        deck.with { mut d => d.board.close() }
+        deck.with { mut d => d.close() }
         ready.close()
     }
     fn report(flight: u64, done: u64, total: Option<u64>, message: str) {
         if deck.with({ mut d => d.board.report(flight, done, total, message) }) { handle.wake() }
     }
-    fn stopped(flight: u64) -> bool { deck.with { d => d.board.stopped(flight) } }
+    fn stopped(flight: u64) -> bool { handle.is_stopping() || deck.with { d => d.board.stopped(flight) } }
+}
+
+priv fn Deck.seat(mut d: Deck, meta: http.RequestMeta, stream: u64) -> u64 {
+    d.trips.push(Trip { conn: meta.conn_id, request: meta.request_id, flight: STANDING + stream, work: .None })
+    STANDING + stream
+}
+
+priv fn Deck.beat(mut d: Deck) -> bool {
+    let calls = d.board.beat()
+    d.crowd.beat() || calls
+}
+
+priv fn Deck.close(mut d: Deck) {
+    d.board.close()
+    d.crowd.close()
+}
+
+priv fn fresh_session() -> Option<str> needs { std.sys.Random } {
+    let .Ok(raw) = (try std.sys.Random.bytes(24)) else { return .None }
+    let out = ""
+    std.enc.push_hex(mut out, raw.view_of(), raw.len())
+    .Some(out)
 }
 
 priv fn Deck.take(mut d: Deck, flight: u64) -> (Option<mcp.Taken>, Option<mcp.Work>) {
+    if flight >= STANDING { return (d.crowd.take(flight - STANDING, BYTES_A_TURN), .None) }
     let taken = d.board.take(flight, BYTES_A_TURN)
     let work: Option<mcp.Work> = .None
     if taken is .Some(t) && t.starts {

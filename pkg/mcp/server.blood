@@ -17,12 +17,14 @@ pub struct Server {
     pub instructions: str = ""
     pub fresh_ms: u64 = 0
     pub resource_metadata: str = ""
+    pub announces: bool = false
 }
 
 pub struct Answer {
     pub status: u16
     pub body: str = ""
     pub challenge: str = ""
+    pub opens: bool = false
 }
 
 pub struct Work {
@@ -35,6 +37,8 @@ pub struct Work {
 pub enum Opened {
     Answered { answer: Answer }
     Ready { work: Work }
+    Listens { id: str, interest: Interest }
+    Watches { id: str, uri: str, on: bool }
 }
 
 priv struct Fault {
@@ -73,6 +77,16 @@ pub fn Server.finish(s: Server, work: Work, reply: Reply) -> Answer {
     }
 }
 
+pub fn Server.everything(s: Server) -> Interest needs { Tools, Resources, Prompts } {
+    Interest { tools: s.announces && Tools.offered(), prompts: s.announces && Prompts.offered(), resources: s.announces && Resources.offered() }
+}
+
+pub fn watched(id: str) -> Answer { Answer { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" } }
+
+pub fn unheard(id: str, why: str) -> Answer {
+    Answer { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${jsonrpc.ERR_INVALID_REQUEST},\"message\":${std.json.encode<str>(why)}}}" }
+}
+
 pub fn Work.wants_stream(w: Work) -> bool { w.slow || w.token.len() > 0 }
 
 pub fn Work.aboard(move w: Work, flight: u64) -> Work { Work { call: Call { flight, ..w.call }, id: w.id, token: w.token, slow: w.slow } }
@@ -82,7 +96,12 @@ pub fn Work.token(w: Work) -> str { w.token.clone() }
 pub fn Work.leaving_stops(w: Work) -> bool { !w.call.version.has_handshake() }
 
 priv fn Server.settle(s: Server, move opened: Opened) -> Answer needs { Tools } {
-    match move opened { .Answered(answer) => answer, .Ready(work) => s.finish(work, Tools.call(work.call)) }
+    match move opened {
+        .Answered(answer) => answer,
+        .Ready(work) => s.finish(work, Tools.call(work.call)),
+        .Listens { id, .. } => unheard(id, "This server has no standing stream"),
+        .Watches { id, .. } => unheard(id, "Watching a resource needs a session"),
+    }
 }
 
 priv fn Server.receive_batch(s: Server, caller: Caller, items: Vec<jsonrpc.IncomingItem>, header: str -> Option<str>) -> Answer needs { Tools, Resources, Prompts } {
@@ -115,8 +134,12 @@ priv fn Server.open_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, h
                 let ready: Result<Work, Fault> = try s.tool_ready(caller, request.id, params, header)
                 return match move ready { .Ok(work) => .Ready(work), .Err(fault) => .Answered(refused(request.id, fault)) }
             }
+            if s.announces && (request.method == "subscriptions/listen" || request.method == "resources/subscribe" || request.method == "resources/unsubscribe") {
+                let heard: Result<Opened, Fault> = try s.standing(caller, request.id, request.method, params, header)
+                return match move heard { .Ok(opened) => opened, .Err(fault) => .Answered(refused(request.id, fault)) }
+            }
             let done: Result<str, Fault> = try s.serve(caller, request.method, params, header)
-            .Answered(match done { .Ok(result) => answered(request.id, result), .Err(fault) => refused(request.id, fault) })
+            .Answered(match done { .Ok(result) => Answer { opens: request.method == "initialize", ..answered(request.id, result) }, .Err(fault) => refused(request.id, fault) })
         },
     }
 }
@@ -148,6 +171,53 @@ priv fn Server.serve(s: Server, sender: Caller, method: str, params: str, header
             _ => fail unknown_method(method, 404),
         }
     }
+}
+
+priv fn Server.standing(s: Server, sender: Caller, id: jsonrpc.Id, method: str, params: str, header: str -> Option<str>) -> Opened needs { Tools, Resources, Prompts } fails { Fault } {
+    let asked = read_terms(method, params, header)?
+    let caller = placed(sender, params)
+    if method != "subscriptions/listen" {
+        if !asked.version.has_handshake() || !Resources.offered() { fail not_offered(method, asked.version) }
+        let .Some(uri) = text_field(params, "uri") else { fail bad_params("params needs uri") }
+        let on = method == "resources/subscribe"
+        if on {
+            let (of, _) = located(caller, asked.version, uri)?
+            if !caller.holds(of.scope) { fail s.needs_scope(of.scope) }
+        }
+        return .Watches { id: id_text(id), uri, on }
+    }
+    if asked.version.has_handshake() { fail unknown_method(method, 200) }
+    let wanted = object_field(params, "notifications")?
+    let all = s.everything()
+    let interest = Interest {
+        tools: all.tools && is_true(wanted, "toolsListChanged"),
+        prompts: all.prompts && is_true(wanted, "promptsListChanged"),
+        resources: all.resources && is_true(wanted, "resourcesListChanged"),
+    }
+    if all.resources { for uri in uris_in(wanted)? { if can_read(caller, asked.version, uri) { let _ = interest.add(uri) } } }
+    .Listens { id: id_text(id), interest }
+}
+
+priv fn can_read(caller: Caller, version: Version, uri: str) -> bool needs { Resources } {
+    let found: Result<(Resource, Ask), Fault> = try located(caller, version, uri)
+    match found { .Ok((of, _)) => caller.holds(of.scope), .Err(_) => false }
+}
+
+priv fn is_true(object: str, key: str) -> bool {
+    try { std.json.Cursor.new(object).opt_bool(key)? ?? false } catch { std.json.Bad { .. } => false }
+}
+
+priv fn uris_in(wanted: str) -> Vec<str> fails { Fault } {
+    try {
+        let .Some(c) = std.json.Cursor.new(wanted).opt_field("resourceSubscriptions")? else { return [] }
+        c.decode<Vec<str>>()?
+    } catch { std.json.Bad { .. } => fail bad_params("resourceSubscriptions must be a list of addresses") }
+}
+
+priv fn id_text(id: jsonrpc.Id) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(id, mut out)
+    std.bytes.to_str(out) ?? "null"
 }
 
 priv fn read_terms(method: str, params: str, header: str -> Option<str>) -> Asked fails { Fault } {
@@ -212,7 +282,7 @@ priv fn Server.discovered(s: Server) -> str needs { Tools, Resources, Prompts } 
     w.begin_array()
     w.str(LATEST.name())
     w.end_array()
-    write_capabilities(mut w)
+    s.write_capabilities(mut w)
     if s.instructions.len() > 0 { w.field_str("instructions", s.instructions) }
     s.write_freshness(mut w, "public")
     s.write_meta(mut w, [])
@@ -224,7 +294,7 @@ priv fn Server.initialized(s: Server, params: str) -> str needs { Tools, Resourc
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("protocolVersion", Version.agree(text_field(params, "protocolVersion") ?? "").name())
-    write_capabilities(mut w)
+    s.write_capabilities(mut w)
     w.key("serverInfo")
     s.write_info(mut w)
     if s.instructions.len() > 0 { w.field_str("instructions", s.instructions) }
@@ -403,12 +473,12 @@ priv fn Server.written(s: Server, r: Reply, version: Version) -> str fails { std
     w.finish()
 }
 
-priv fn write_capabilities(mut w: std.json.Writer) needs { Tools, Resources, Prompts } {
+priv fn Server.write_capabilities(s: Server, mut w: std.json.Writer) needs { Tools, Resources, Prompts } {
     w.key("capabilities")
     w.begin_object()
-    if Tools.offered() { put_raw(mut w, "tools", "{}") }
-    if Resources.offered() { put_raw(mut w, "resources", "{}") }
-    if Prompts.offered() { put_raw(mut w, "prompts", "{}") }
+    if Tools.offered() { put_raw(mut w, "tools", if s.announces { r#"{"listChanged":true}"# } else { "{}" }) }
+    if Resources.offered() { put_raw(mut w, "resources", if s.announces { r#"{"listChanged":true,"subscribe":true}"# } else { "{}" }) }
+    if Prompts.offered() { put_raw(mut w, "prompts", if s.announces { r#"{"listChanged":true}"# } else { "{}" }) }
     w.end_object()
 }
 

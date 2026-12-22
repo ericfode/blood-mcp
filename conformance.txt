@@ -42,3 +42,6 @@
 2025-11-25 prompts-get-with-image
 2026-07-28 tools-call-with-progress
 2025-11-25 tools-call-with-progress
+2025-11-25 resources-subscribe
+2025-11-25 resources-unsubscribe
+2025-11-25 server-sse-multiple-streams
