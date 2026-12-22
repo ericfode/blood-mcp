@@ -1,0 +1,272 @@
+namespace mcp_client
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum Phase { Fresh, Probing, Opening, Greeting, Ready, Refused }
+
+@derive(Eq, Ord, Hash)
+pub struct Client {
+    name: str
+    version: str
+    capabilities: str = "{}"
+    follows: bool = false
+    phase: Phase = .Fresh
+    agreed: mcp.Version = mcp.LATEST
+    probed_again: bool = false
+    session: str = ""
+    server: str = "{}"
+    next: u64 = 1
+    marks: Vec<Marked> = []
+}
+
+@derive(Eq, Ord, Hash)
+priv struct Marked {
+    pub tool: str
+    pub names: Vec<str>
+    pub paths: Vec<Vec<str>>
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Letter {
+    pub id: u64 = 0
+    pub method: str = ""
+    pub params: str = "{}"
+    pub headers: Vec<(str, str)> = []
+    pub body: str
+}
+
+@derive(Eq, Ord, Hash)
+pub enum Next {
+    Send { letter: Letter }
+    Ready
+    Unauthorized
+    Refused { why: str }
+}
+
+@derive(Copy, Eq)
+pub struct NotReady {}
+
+pub const SESSION_HEADER: str = "Mcp-Session-Id"
+
+pub fn Client.new(name: str, version: str) -> Client { Client { name: name.clone(), version: version.clone() } }
+
+pub fn Client.offering(move c: Client, capabilities: str) -> Client { Client { capabilities: capabilities.clone(), ..c } }
+
+pub fn Client.following(move c: Client) -> Client { Client { follows: true, ..c } }
+
+pub fn Client.phase(c: Client) -> Phase { c.phase }
+
+pub fn Client.agreed(c: Client) -> mcp.Version { c.agreed }
+
+pub fn Client.server(c: Client) -> str { c.server.clone() }
+
+pub fn Client.session(c: Client) -> str { c.session.clone() }
+
+pub fn Client.connect(mut c: Client) -> Letter {
+    c.agreed = mcp.LATEST
+    c.probed_again = false
+    c.session = ""
+    c.marks = []
+    c.probe()
+}
+
+pub fn Client.settle(mut c: Client, status: u16, session: str, reply: Reply) -> Next {
+    if c.phase is .Fresh || c.phase is .Ready || c.phase is .Refused { return c.refuse("Nothing was asked") }
+    if status == 401 || status == 403 {
+        c.phase = .Refused
+        return .Unauthorized
+    }
+    match c.phase {
+        .Probing => c.probed(status, reply),
+        .Opening => c.opened(status, session, reply),
+        _ => {
+            if status >= 400 { return c.refuse("The server answered the greeting with status $status") }
+            c.phase = .Ready
+            .Ready
+        },
+    }
+}
+
+pub fn Client.ask(mut c: Client, method: str, params: str) -> Letter fails { NotReady } {
+    if !(c.phase is .Ready) { fail NotReady {} }
+    c.write(method, params)
+}
+
+pub fn Client.call_tool(mut c: Client, name: str, arguments: str) -> Letter fails { NotReady } {
+    c.ask("tools/call", tool_params(name, arguments))?
+}
+
+pub fn Client.again(mut c: Client, letter: Letter, answers: Vec<(str, str)>, state: Option<str>) -> Letter fails { NotReady } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for (name, json) in fields_of(letter.params) { if name != "inputResponses" && name != "requestState" { put_json(mut w, name, json) } }
+    if answers.len() > 0 {
+        w.key("inputResponses")
+        w.begin_object()
+        for (name, json) in answers { put_json(mut w, name, json) }
+        w.end_object()
+    }
+    if state is .Some(s) { put_json(mut w, "requestState", s) }
+    w.end_object()
+    c.ask(letter.method, w.finish())?
+}
+
+pub fn Client.answer(c: Client, id: str, result: Option<str>) -> Letter {
+    let outcome = match result { .Some(json) => "\"result\":$json", .None => "\"error\":{\"code\":-32601,\"message\":\"This client does not offer that\"}" }
+    Letter { headers: c.old_headers(), body: "{\"jsonrpc\":\"2.0\",\"id\":$id,$outcome}" }
+}
+
+pub fn Client.give_up(c: Client, letter: Letter) -> Option<Letter> {
+    if !c.agreed.has_handshake() || !(c.phase is .Ready) || letter.id == 0 { return .None }
+    .Some(c.tell("notifications/cancelled", "{\"requestId\":${letter.id}}"))
+}
+
+pub fn Client.learn(mut c: Client, tools: Vec<Offer>) {
+    for t in tools {
+        let kept: Vec<Marked> = []
+        for m in std.mem.replace<Vec<Marked>>(mut c.marks, []) { if m.tool != t.name { kept.push(m.clone()) } }
+        if t.marks.len() > 0 { kept.push(Marked { tool: t.name.clone(), names: [m.name.clone() for m in t.marks], paths: [m.path.clone() for m in t.marks] }) }
+        c.marks = kept
+    }
+}
+
+priv fn Client.probe(mut c: Client) -> Letter {
+    c.phase = .Probing
+    c.write("server/discover", "{}")
+}
+
+priv fn Client.probed(mut c: Client, status: u16, reply: Reply) -> Next {
+    match reply {
+        .Result { json } => {
+            if !has_field(json, "supportedVersions") { return c.open(mcp.Version.V20251125) }
+            c.server = json.clone()
+            c.choose(texts_in(json, "supportedVersions"), true)
+        },
+        .Error { code, data, .. } if code == mcp.UNSUPPORTED_VERSION.to_i64() => c.choose(texts_in(data, "supported"), false),
+        .Error { code, message, .. } if code == mcp.HEADER_MISMATCH.to_i64() || code == mcp.MISSING_CAPABILITY.to_i64() => c.refuse(message),
+        .Nothing if status >= 500 || status == 429 => c.refuse("The server answered with status $status"),
+        _ => c.open(mcp.Version.V20251125),
+    }
+}
+
+priv fn Client.choose(mut c: Client, named: Vec<str>, answered: bool) -> Next {
+    if named.contains(mcp.LATEST.name()) {
+        if answered {
+            c.phase = .Ready
+            return .Ready
+        }
+        if c.probed_again { return c.refuse("The server names ${mcp.LATEST.name()} and refuses it") }
+        c.probed_again = true
+        return .Send(c.probe())
+    }
+    for v in [mcp.Version.V20251125, mcp.Version.V20250618, mcp.Version.V20250326] { if named.contains(v.name()) { return c.open(v) } }
+    c.refuse("The server speaks only ${std.text.join(named, ", ")}")
+}
+
+priv fn Client.open(mut c: Client, version: mcp.Version) -> Next {
+    c.phase = .Opening
+    c.agreed = version
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", version.name())
+    put_json(mut w, "capabilities", c.capabilities)
+    w.key("clientInfo")
+    c.write_info(mut w)
+    w.end_object()
+    let id = c.take_id()
+    let params = w.finish()
+    .Send(Letter { id, method: "initialize", body: request(id, "initialize", params), params, headers: [] })
+}
+
+priv fn Client.opened(mut c: Client, status: u16, session: str, reply: Reply) -> Next {
+    match reply {
+        .Result { json } => {
+            let named = text_in(json, "protocolVersion") ?? ""
+            let .Some(version) = mcp.Version.parse(named) else { return c.refuse("The server speaks only $named") }
+            if !version.has_handshake() { return c.refuse("The server opened a session for $named, which has none") }
+            c.agreed = version
+            c.session = session.clone()
+            c.server = json.clone()
+            c.phase = .Greeting
+            .Send(c.tell("notifications/initialized", "{}"))
+        },
+        .Error { message, .. } => c.refuse(message),
+        _ => c.refuse("The server answered the opening with status $status and no result"),
+    }
+}
+
+priv fn Client.refuse(mut c: Client, why: str) -> Next {
+    c.phase = .Refused
+    .Refused(why.clone())
+}
+
+priv fn Client.take_id(mut c: Client) -> u64 {
+    let id = c.next
+    c.next += 1
+    id
+}
+
+priv fn Client.write(mut c: Client, method: str, given: str) -> Letter {
+    let id = c.take_id()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for (name, json) in fields_of(given) { if name != "_meta" { put_json(mut w, name, json) } }
+    let extra = fields_of(object_in(given, "_meta"))
+    if !c.agreed.has_handshake() || c.follows || extra.len() > 0 {
+        w.key("_meta")
+        w.begin_object()
+        for (name, json) in extra { if !is_ours(name) { put_json(mut w, name, json) } }
+        if c.follows { w.field_u64("progressToken", id) }
+        if !c.agreed.has_handshake() {
+            w.field_str(mcp.VERSION_KEY, c.agreed.name())
+            w.key(mcp.CLIENT_KEY)
+            c.write_info(mut w)
+            put_json(mut w, mcp.CAPABILITIES_KEY, c.capabilities)
+        }
+        w.end_object()
+    }
+    w.end_object()
+    let params = w.finish()
+    let headers = if c.agreed.has_handshake() { c.old_headers() } else { c.new_headers(method, params) }
+    Letter { id, method: method.clone(), body: request(id, method, params), params, headers }
+}
+
+priv fn Client.tell(c: Client, method: str, params: str) -> Letter {
+    Letter { method: method.clone(), params: params.clone(), headers: c.old_headers(), body: "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}" }
+}
+
+priv fn Client.old_headers(c: Client) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(mcp.VERSION_HEADER, c.agreed.name())]
+    if c.session.len() > 0 { out.push((SESSION_HEADER, c.session.clone())) }
+    out
+}
+
+priv fn Client.new_headers(c: Client, method: str, params: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(mcp.VERSION_HEADER, c.agreed.name()), (mcp.METHOD_HEADER, method.clone())]
+    let named: Option<str> = match method {
+        "tools/call" | "prompts/get" => text_in(params, "name"),
+        "resources/read" => text_in(params, "uri"),
+        _ => .None,
+    }
+    let .Some(name) = named else { return out }
+    out.push((mcp.NAME_HEADER, mcp.encode_header(name)))
+    if method != "tools/call" { return out }
+    let arguments = object_in(params, "arguments")
+    for m in c.marks {
+        if m.tool != name { continue }
+        for i in 0..m.names.len() {
+            if mcp.param_header_value(arguments, m.paths[i]) is .Some(value) { out.push(("${mcp.PARAM_HEADER_PREFIX}${m.names[i]}", mcp.encode_header(value))) }
+        }
+    }
+    out
+}
+
+priv fn Client.write_info(c: Client, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", c.name)
+    w.field_str("version", c.version)
+    w.end_object()
+}
+
+priv fn is_ours(name: str) -> bool { name == "progressToken" || name == mcp.VERSION_KEY || name == mcp.CLIENT_KEY || name == mcp.CAPABILITIES_KEY }
+
+priv fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }

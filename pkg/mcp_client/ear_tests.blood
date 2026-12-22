@@ -1,0 +1,87 @@
+namespace mcp_client.ear_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, HearsOthers, TakesTheLast }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { Answer { id: u64 }, Fail { id: u64 }, Want, Progress { id: u64 }, Note, Garbage }
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    pub ear: mcp_client.Ear
+    pub first: Option<Act> = .None
+    pub late: bool = false
+    pub foreign: bool = false
+}
+
+@derive(Copy)
+priv struct Stream { priv bug: Bug }
+
+priv const MINE: u64 = 7
+
+priv fn wire(a: Act) -> str {
+    match a {
+        .Answer { id } => "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"of\":$id}}",
+        .Fail { id } => "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$id,\"message\":\"no\"}}",
+        .Want => "{\"jsonrpc\":\"2.0\",\"id\":$MINE,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s\"}}",
+        .Progress { id } => "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":$id,\"progress\":1}}",
+        .Note => r#"{"jsonrpc":"2.0","method":"notifications/message","params":{}}"#,
+        .Garbage => "{\"jsonrpc\":",
+    }
+}
+
+priv fn settled_by(a: Act) -> mcp_client.Reply {
+    match a {
+        .Answer { id } => .Result("{\"of\":$id}"),
+        .Fail { id } => .Error { code: id.to_i64(), message: "no", data: "{}" },
+        .Want => .Wants { wants: [], state: .Some("\"s\"") },
+        _ => .Nothing,
+    }
+}
+
+priv fn is_mine(a: Act) -> bool { match a { .Answer { id } | .Fail { id } => id == MINE, .Want => true, _ => false } }
+
+impl verify.Named<Act> for Stream {
+    fn action_name(m: Stream, a: Act) -> str {
+        match a { .Answer { .. } => "answer", .Fail { .. } => "fail", .Want => "want", .Progress { .. } => "progress", .Note => "note", .Garbage => "garbage" }
+    }
+}
+
+impl verify.Model<World, Act> for Stream {
+    fn init(m: Stream, mut out: Vec<World>) { out.push(World { ear: mcp_client.Ear.of(mcp_client.Letter { id: MINE, body: "" }) }) }
+
+    fn actions(m: Stream, s: World, mut out: Vec<Act>) {
+        for a in [Act.Want, Act.Note, Act.Garbage] { out.push(a) }
+        for id in [MINE, 8] {
+            out.push(.Answer { id })
+            out.push(.Fail { id })
+            out.push(.Progress { id })
+        }
+    }
+
+    fn step(m: Stream, s: World, a: Act) -> Option<World> {
+        let w = s.clone()
+        let asides = w.ear.hear(wire(a))
+        if m.bug is .HearsOthers { if a is .Answer { .. } { w.ear.reply = settled_by(a) } }
+        if m.bug is .TakesTheLast && is_mine(a) { w.ear.reply = settled_by(a) }
+        if s.first is .Some(_) && asides.len() > 0 { w.late = true }
+        if a is .Progress { id } && id != MINE && asides.len() > 0 { w.foreign = true }
+        if s.first is .None && is_mine(a) { w.first = .Some(a) }
+        if w == s { .None } else { .Some(w) }
+    }
+
+    fn check(m: Stream, s: World, mut out: Vec<verify.FailureId>) {
+        if s.late { out.push(verify.FailureId.invariant("quiet_after_the_answer", .Custom("order"))) }
+        if s.foreign { out.push(verify.FailureId.invariant("only_own_progress", .Custom("identity"))) }
+        let expected: mcp_client.Reply = match s.first { .Some(a) => settled_by(a), .None => .Nothing }
+        if s.ear.reply != expected { out.push(verify.FailureId.invariant("the_first_own_answer_stands", .Custom("identity"))) }
+    }
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> { verify.spec<Stream, World, Act>(Stream { bug }).try_explore(.{ name: "ear" }).verdict }
+
+test "the first answer to its own request stands, and nothing is heard after it" { explored(.None).assert_proved() }
+
+test "an ear that hears others, or takes the last answer, is caught" {
+    for bug in [Bug.HearsOthers, Bug.TakesTheLast] { assert explored(bug) is .Violated { .. } }
+}

@@ -10,6 +10,7 @@ pub fn audit(caller: Caller) -> Vec<str> needs { Tools, Resources, Prompts } {
     note_repeats(mut out, "prompt", [p.name.clone() for p in prompts])
     for t in tools {
         if !is_object(t.input_schema) { out.push("tool ${t.name} has an input schema that is not a JSON object") }
+        if header_fault(t.input_schema) is .Some(why) { out.push("tool ${t.name}: $why") }
         if t.output_schema.len() > 0 && !is_object(t.output_schema) { out.push("tool ${t.name} has an output schema that is not a JSON object") }
         if t.meta.len() > 0 && !is_object(t.meta) { out.push("tool ${t.name} has meta that is not a JSON object") }
         if t.page.len() == 0 { continue }
@@ -33,6 +34,16 @@ pub fn audit(caller: Caller) -> Vec<str> needs { Tools, Resources, Prompts } {
 priv fn note_repeats(mut out: Vec<str>, kind: str, move names: Vec<str>) {
     let seen = std.Set.new<str>()
     for name in names { if !seen.insert(name.clone()) { out.push("two of kind $kind are named $name") } }
+}
+
+priv fn header_fault(input_schema: str) -> Option<str> {
+    try {
+        let _ = param_headers(input_schema)?
+        .None
+    } catch {
+        std.json.Bad { .. } => .None,
+        BadMark { why } => .Some(why),
+    }
 }
 
 priv fn is_object(json: str) -> bool {

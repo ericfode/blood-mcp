@@ -11,6 +11,7 @@ trap '[ -z "$server" ] || kill "$server"; rm -rf "$work"' EXIT
 
 blood build conformance.main -o "$work/server"
 blood build page_peer.main -o "$work/page"
+blood build client_peer.main -o "$work/client"
 "$work/server" "$port" 2>"$work/server.txt" &
 server=$!
 for _ in $(seq 50); do
@@ -21,13 +22,15 @@ done
 (cd "$work" && npm init -y >/dev/null && npm install --silent @modelcontextprotocol/conformance@0.2.0 @modelcontextprotocol/ext-apps@2.2.0)
 cp page_host.mjs "$work"
 node "$work/page_host.mjs" "$work/page"
+node client_host.mjs "$work/client"
 
 run() {
-  local out="$work/$1-$2.txt"
-  if (cd "$work" && npx conformance server --url "http://localhost:$port/mcp" --spec-version "$1" --scenario "$2" >"$out" 2>&1 </dev/null); then
-    echo "ok   $1 $2"
+  local side="$1" out="$work/$1-$2-$3.txt" target=(--url "http://localhost:$port/mcp")
+  [ "$side" = server ] || target=(--command "$work/client")
+  if (cd "$work" && npx conformance "$side" "${target[@]}" --spec-version "$2" --scenario "$3" >"$out" 2>&1 </dev/null); then
+    echo "ok   $side $2 $3"
   else
-    echo "FAIL $1 $2"
+    echo "FAIL $side $2 $3"
     cat "$out"
     return 1
   fi
@@ -42,8 +45,12 @@ sleep 0.3
 grep -q "the client left" "$work/server.txt" || { echo "FAIL a tool does not hear that its client left"; exit 1; }
 echo "ok   a tool hears that its client left"
 
-xargs -P 4 -L 1 bash -c 'run "$1" "$2"' _ <conformance.txt
-echo "conformance ok ($(wc -l <conformance.txt) scenarios)"
+MCP_CONFORMANCE_SCENARIO=against-this-server "$work/client" "http://localhost:$port/mcp" 2>"$work/client.txt" || { cat "$work/client.txt"; exit 1; }
+[ "$(grep -c '^progress ' "$work/client.txt")" = 3 ] || { echo "FAIL the client does not hear the server's progress"; cat "$work/client.txt"; exit 1; }
+echo "ok   the client and the server of this library talk to each other"
+
+{ sed 's/^/server /' conformance.txt; sed 's/^/client /' conformance_client.txt; } | xargs -P 4 -L 1 bash -c 'run "$1" "$2" "$3"' _
+echo "conformance ok ($(cat conformance.txt conformance_client.txt | wc -l) scenarios)"
 
 call_old() {
   curl -s -m 5 -o /dev/null "http://localhost:$port/mcp" -H 'Content-Type: application/json' -H "Accept: $2" -H 'MCP-Protocol-Version: 2025-11-25' \

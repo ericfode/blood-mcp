@@ -1,0 +1,10 @@
+Package {
+    name: "mcp_client_http"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "mcp", caps: [] }
+        Dep { name: "mcp_client", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
