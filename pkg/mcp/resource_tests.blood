@@ -1,0 +1,203 @@
+namespace mcp.resource_tests
+
+priv const PAGE: str = "ui://desk/board"
+
+priv layer Desk: mcp.Tools {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> {
+        [
+            mcp.Tool { name: "open", meta: r#"{"k":1,"ui":{"stale":true}}"# }.showing(PAGE),
+            mcp.Tool { name: "refresh" }.showing(PAGE).only_for(.Page),
+            mcp.Tool { name: "think" }.only_for(.Model),
+        ]
+    }
+    fn call(call: mcp.Call) -> mcp.Reply { mcp.Reply.text(if call.shows_pages() { "page" } else { "text" }) }
+}
+
+priv layer Shelf: mcp.Resources {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Resource> {
+        [
+            mcp.page(PAGE, "board", mcp.PageRules { connect: ["https://api.example"], clipboard_write: true, border: .Some(false) }),
+            mcp.Resource { uri: "note://a", name: "a", mime: "text/plain", size: .Some(5) },
+            mcp.Resource { uri: "note://locked", name: "locked" }.requiring("admin"),
+        ]
+    }
+    fn templates(_caller: mcp.Caller) -> Vec<mcp.Template> {
+        [
+            mcp.Template { uri: "row://{table}/{id}.json", name: "row", mime: "application/json" },
+            mcp.Template { uri: "vault://{+path}", name: "vault" }.requiring("admin"),
+        ]
+    }
+    fn read(ask: mcp.Ask) -> mcp.Found {
+        match ask.uri {
+            "ui://desk/board" => mcp.Found.text("<p>board"),
+            "note://a" => mcp.Found.bytes([104, 105]),
+            "row://t/none.json" => .Missing,
+            "row://t/bad.json" => .Broken("the row is damaged"),
+            _ => mcp.Found.text("${ask.template} ${ask.value("table")} ${ask.value("id")}"),
+        }
+    }
+}
+
+priv layer Script: mcp.Prompts {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Prompt> {
+        [mcp.Prompt { name: "greet" }.taking(mcp.PromptInput { name: "who" }).taking(mcp.PromptInput { name: "how", required: false })]
+    }
+    fn write(r: mcp.Request) -> Vec<mcp.Message> { [mcp.Message.user("hello ${r.value("who")}${r.value("how")}"), mcp.Message.assistant("hi")] }
+}
+
+priv fn sent(version: str, side: mcp.Side, scopes: Vec<str>, method: str, params: str, capabilities: str) -> mcp.Answer {
+    let modern = version == "2026-07-28"
+    let meta = if modern { "\"_meta\":{\"${mcp.VERSION_KEY}\":\"$version\",\"${mcp.CAPABILITIES_KEY}\":$capabilities}" } else { "" }
+    let joined = if modern && params.len() > 0 { "$meta,$params" } else { "$meta$params" }
+    let c = std.json.Cursor.new("{$params}")
+    let name = try { c.opt_str(if method == "resources/read" { "uri" } else { "name" })? } catch { std.json.Bad { .. } => .None }
+    provide { Desk, Shelf, Script } {
+        mcp.Server { name: "desk", version: "1" }.receive(
+            mcp.Caller { scopes: scopes.clone(), side },
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$joined}}",
+            { header =>
+                match header {
+                    "MCP-Protocol-Version" => .Some(version.clone()),
+                    "Mcp-Method" if modern => .Some(method.clone()),
+                    "Mcp-Name" if modern => name.clone(),
+                    _ => .None,
+                }
+            },
+        )
+    }
+}
+
+priv fn modern(method: str, params: str) -> mcp.Answer { sent("2026-07-28", .Unknown, [], method, params, "{}") }
+
+priv fn old(method: str, params: str) -> mcp.Answer { sent("2025-11-25", .Unknown, [], method, params, "{}") }
+
+test "a page carries its rules where it is listed and where it is read" {
+    let rules = r#""_meta":{"ui":{"csp":{"connectDomains":["https://api.example"]},"permissions":{"clipboardWrite":{}},"prefersBorder":false}}"#
+    let listed = modern("resources/list", "")
+    assert listed.body.contains(rules)
+    assert listed.body.contains(r#""mimeType":"text/html;profile=mcp-app""#)
+    let read = modern("resources/read", r#""uri":"ui://desk/board""#)
+    assert read.body.contains(rules)
+    assert read.body.contains(r#""text":"<p>board""#)
+    assert read.body.contains(r#""cacheScope":"private""#)
+}
+
+test "a tool names its page and keeps its own meta" {
+    let listed = old("tools/list", "")
+    assert listed.body.contains(r#""_meta":{"k":1,"ui":{"resourceUri":"ui://desk/board"}}"#)
+    assert listed.body.contains(r#""_meta":{"ui":{"resourceUri":"ui://desk/board","visibility":["app"]}}"#)
+    assert listed.body.contains(r#""_meta":{"ui":{"visibility":["model"]}}"#)
+}
+
+test "a tool is listed for a side exactly when that side may call it" {
+    for side in [mcp.Side.Unknown, mcp.Side.Model, mcp.Side.Page] {
+        for version in ["2025-11-25", "2026-07-28"] {
+            let listed = sent(version, side, [], "tools/list", "", "{}")
+            for tool in ["open", "refresh", "think"] {
+                let shown = listed.body.contains("\"name\":\"$tool\"")
+                let called = sent(version, side, [], "tools/call", "\"name\":\"$tool\"", "{}")
+                assert called.status == if shown { 200 } else { 403 }
+                assert shown == (side is .Unknown || tool == "open" || (side is .Page) == (tool == "refresh"))
+            }
+        }
+    }
+}
+
+test "a request that names the page extension comes from the page" {
+    let mark = r#""name":"think","_meta":{"io.modelcontextprotocol/ui":{}}"#
+    assert old("tools/call", mark).status == 403
+    assert sent("2025-11-25", .Model, [], "tools/call", mark, "{}").status == 200
+}
+
+test "a call says whether the client can show pages" {
+    let able = r#"{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}"#
+    assert sent("2026-07-28", .Unknown, [], "tools/call", r#""name":"open""#, able).body.contains(r#""text":"page""#)
+    assert modern("tools/call", r#""name":"open""#).body.contains(r#""text":"text""#)
+}
+
+test "a resource is read as text, bytes or a filled template" {
+    assert old("resources/read", r#""uri":"note://a""#).body.contains(r#"{"uri":"note://a","mimeType":"text/plain","blob":"aGk="}"#)
+    let row = old("resources/read", r#""uri":"row://ships/x%20y.json""#)
+    assert row.body.contains(r#""mimeType":"application/json","text":"row://{table}/{id}.json ships x y""#)
+    assert old("resources/templates/list", "").body.contains(r#"{"uriTemplate":"row://{table}/{id}.json","name":"row","mimeType":"application/json"}"#)
+}
+
+test "a missing resource and a broken one are told apart" {
+    for uri in ["note://b", "row://t/none.json", "row://a/b/c.json"] {
+        let now = modern("resources/read", "\"uri\":\"$uri\"")
+        assert now.body.contains("\"code\":-32602")
+        assert now.body.contains("\"data\":{\"uri\":\"$uri\"}")
+        assert old("resources/read", "\"uri\":\"$uri\"").body.contains("\"code\":-32002")
+    }
+    assert modern("resources/read", r#""uri":"row://t/bad.json""#).body.contains("\"code\":-32603")
+}
+
+test "a scope guards a resource and a template" {
+    for uri in ["note://locked", "vault://a/b"] {
+        let refused = modern("resources/read", "\"uri\":\"$uri\"")
+        assert refused.status == 403
+        assert refused.challenge.contains("scope=\"admin\"")
+        assert sent("2026-07-28", .Unknown, ["admin"], "resources/read", "\"uri\":\"$uri\"", "{}").status == 200
+    }
+    assert !modern("resources/list", "").body.contains("locked")
+    assert !modern("resources/templates/list", "").body.contains("vault")
+}
+
+test "a prompt is filled from its arguments" {
+    assert modern("prompts/list", "").body.contains(r#""arguments":[{"name":"who","required":true},{"name":"how","required":false}]"#)
+    let said = modern("prompts/get", r#""name":"greet","arguments":{"who":"Ann"}"#)
+    assert said.body.contains(r#""messages":[{"role":"user","content":{"type":"text","text":"hello Ann"}},{"role":"assistant","content":{"type":"text","text":"hi"}}]"#)
+    assert modern("prompts/get", r#""name":"greet""#).body.contains("needs the text argument who")
+    assert modern("prompts/get", r#""name":"gone""#).body.contains("\"code\":-32602")
+}
+
+priv fn values(template: str, uri: str) -> str {
+    match (mcp.Template { uri: template.clone(), name: "t" }).values(uri) {
+        .Some(found) => std.text.join([ "$k=$v" for (k, v) in found ], ","),
+        .None => "none",
+    }
+}
+
+test "a template matches the whole address" {
+    assert values("a://{x}", "a://1") == "x=1"
+    assert values("a://{x}", "a://") == "none"
+    assert values("a://{x}", "a://1/2") == "none"
+    assert values("a://{x}", "a://1%2F2") == "x=1/2"
+    assert values("a://{x}", "a://%zz") == "none"
+    assert values("a://{+x}", "a://1/2?q") == "x=1/2?q"
+    assert values("a://{x}/b/{y}.md", "a://1/b/2.md") == "x=1,y=2"
+    assert values("a://{x}.md", "a://1.md.md") == "x=1.md"
+    assert values("a://{x}.md", "a://1.mdx") == "none"
+    assert values("a://{x}{y}", "a://12") == "none"
+    assert values("a://b", "a://bc") == "none"
+}
+
+test "every value written into an address is read back" {
+    let marks = ["a", "/", " ", "%", "é", "?", "0"]
+    for one in marks {
+        for two in marks {
+            for three in marks {
+                let x = "$one$two"
+                let y = "$three$one"
+                let uri = "a://"
+                std.url.encode_component(mut uri, x)
+                uri.push("/b/")
+                std.url.encode_component(mut uri, y)
+                uri.push(".md")
+                assert values("a://{x}/b/{y}.md", uri) == "x=$x,y=$y"
+            }
+        }
+    }
+}
+
+priv layer Broken: mcp.Tools {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> {
+        [mcp.Tool { name: "a", input_schema: "[]" }, mcp.Tool { name: "a" }.showing("ui://gone"), mcp.Tool { name: "b" }.showing("note://a")]
+    }
+    fn call(call: mcp.Call) -> mcp.Reply { mcp.Reply.unknown(call) }
+}
+
+test "the audit names what does not fit together" {
+    provide { Desk, Shelf, Script } { assert mcp.audit(mcp.Caller {}).len() == 0 }
+    provide { Broken, Shelf, Script } { assert mcp.audit(mcp.Caller {}).len() == 4 }
+}

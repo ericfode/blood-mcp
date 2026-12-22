@@ -1,7 +1,7 @@
 namespace mcp
 
 @derive(Copy, std.Json, Schema)
-priv enum Side { Buy, Sell }
+priv enum Deal { Buy, Sell }
 
 @derive(std.Json, Schema)
 priv struct Leg {
@@ -15,7 +15,7 @@ priv struct Leg {
 priv struct Order {
     @mcp.Schema(header: "Region")
     pub zone: str
-    pub side: Side
+    pub side: Deal
     @mcp.Schema(minimum: 1, maximum: 500)
     pub count: u32
     pub legs: Vec<Leg>

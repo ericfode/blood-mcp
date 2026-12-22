@@ -8,7 +8,7 @@ pub enum ServeError {
 
 priv const ENDPOINT: u32 = 1
 
-pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, Gate } {
+pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Post, site.path, ENDPOINT, http.RoutePolicy { max_body: .Some(site.max_body), body_plan: .Worker { max_bytes: .Some(site.max_body) } })?
     }
@@ -18,11 +18,11 @@ pub layer Endpoint(site: view Site): http.Exchange needs { mcp.Tools, Gate } {
     }
 }
 
-pub layer Hands(move site: Site): http.WorkerHandler needs { mcp.Tools, Gate } {
+pub layer Hands(move site: Site): http.WorkerHandler needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(site.answer(req)) }
 }
 
-pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.WorkerConfig) needs { mcp.Tools, Gate, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ServeError } {
+pub fn Site.serve(site: Site, move bound: http.BoundServer, workers: http.WorkerConfig) needs { mcp.Tools, mcp.Resources, mcp.Prompts, Gate, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { ServeError } {
     let made: Result<http.WorkerPool, http.WorkerLimitExceeded> = try http.WorkerPool.new(workers)
     let pool = match move made {
         .Ok(p) => p,

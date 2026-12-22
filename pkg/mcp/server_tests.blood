@@ -33,7 +33,7 @@ priv layer Desk: Tools {
 
 priv const MODERN: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
 
-priv fn asked(body: str, headers: Vec<(str, str)>, scopes: Vec<str>) -> Answer needs { Tools } {
+priv fn asked(body: str, headers: Vec<(str, str)>, scopes: Vec<str>) -> Answer needs { Tools, Resources, Prompts } {
     Server { name: "desk", version: "1.0.0" }.receive(Caller { id: "ann", scopes: scopes.clone() }, body, { name => found(headers, name) })
 }
 
@@ -47,14 +47,14 @@ priv fn body(method: str, params: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$fields}}"
 }
 
-priv fn modern(method: str, params: str, extra: Vec<(str, str)>) -> Answer needs { Tools } {
+priv fn modern(method: str, params: str, extra: Vec<(str, str)>) -> Answer needs { Tools, Resources, Prompts } {
     let headers = extra.clone()
     headers.push((VERSION_HEADER.clone(), "2026-07-28"))
     headers.push((METHOD_HEADER.clone(), method.clone()))
     asked(body(method, params), headers, [])
 }
 
-priv fn visited(zone: str) -> Answer needs { Tools } {
+priv fn visited(zone: str) -> Answer needs { Tools, Resources, Prompts } {
     modern("tools/call", r#""name":"visit","arguments":{"zone":"Hello"}"#, [("Mcp-Name", "visit"), ("Mcp-Param-Zone", zone.clone())])
 }
 
@@ -63,7 +63,7 @@ priv fn code_of(a: Answer) -> i64 {
 }
 
 test "a stateless client discovers, lists and calls" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let about = modern("server/discover", "", [])
         assert about.status == 200
         assert about.body.contains(r#""supportedVersions":["2026-07-28"]"#)
@@ -79,7 +79,7 @@ test "a stateless client discovers, lists and calls" {
 }
 
 test "headers must agree with the body" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let add = r#""name":"add","arguments":{"a":2,"b":3}"#
         assert code_of(modern("tools/call", add, [])) == -32020
         assert code_of(modern("tools/call", add, [("mcp-name", "visit")])) == -32020
@@ -92,7 +92,7 @@ test "headers must agree with the body" {
 }
 
 test "a marked argument travels in its own header" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let visit = r#""name":"visit","arguments":{"zone":"Hello"}"#
         assert visited("Hello").status == 200
         assert visited("=?base64?SGVsbG8=?=").status == 200
@@ -104,7 +104,7 @@ test "a marked argument travels in its own header" {
 }
 
 test "a request without its terms is refused" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let headers: Vec<(str, str)> = [("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", "server/discover")]
         let bare = asked(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#, headers, [])
         assert bare.status == 400 && code_of(bare) == -32602
@@ -117,7 +117,7 @@ test "a request without its terms is refused" {
 }
 
 test "a removed or unknown method is not found" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         for method in ["initialize", "ping", "logging/setLevel", "prompts/list", "x/y"] {
             let a = modern(method, "", [])
             assert a.status == 404 && code_of(a) == -32601
@@ -126,7 +126,7 @@ test "a removed or unknown method is not found" {
 }
 
 test "a missing client capability stops the call" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let a = modern("tools/call", r#""name":"asker""#, [("Mcp-Name", "asker")])
         assert a.status == 400 && code_of(a) == -32021
         assert a.body.contains(r#""requiredCapabilities":{"sampling":{}}"#)
@@ -134,7 +134,7 @@ test "a missing client capability stops the call" {
 }
 
 test "a handshake client is served on the same endpoint" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let hello = asked(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#, [], [])
         assert hello.status == 200
         assert hello.body.contains(r#""protocolVersion":"2025-06-18""#)
@@ -153,7 +153,7 @@ test "a handshake client is served on the same endpoint" {
 }
 
 test "arguments that do not fit come back as a tool failure" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let a = modern("tools/call", r#""name":"add","arguments":{"a":"two"}"#, [("Mcp-Name", "add")])
         assert a.status == 200
         assert a.body.contains(r#""isError":true"#)
@@ -162,7 +162,7 @@ test "arguments that do not fit come back as a tool failure" {
 }
 
 test "a scoped tool needs its scope" {
-    provide { Desk } {
+    provide { Desk, Resources.None, Prompts.None } {
         let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"secret","arguments":{"a":1,"b":1}}}"#
         let refused = asked(call, [], [])
         assert refused.status == 403

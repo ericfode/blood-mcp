@@ -3,6 +3,7 @@ namespace mcp
 pub struct Caller {
     pub id: str = ""
     pub scopes: Vec<str> = []
+    pub side: Side = .Unknown
 }
 
 @derive(Copy)
@@ -22,6 +23,8 @@ pub struct Tool {
     pub hints: Hints = Hints {}
     pub scope: str = ""
     pub client_needs: Vec<str> = []
+    pub page: str = ""
+    pub audience: Audience = .Both
     pub meta: str = ""
 }
 
@@ -74,7 +77,7 @@ pub fn Tool.reads(move t: Tool) -> Tool { Tool { hints: Hints { read_only: .Some
 
 pub fn Tool.requiring(move t: Tool, scope: str) -> Tool { Tool { scope: scope.clone(), ..t } }
 
-pub fn Tool.open_to(t: Tool, caller: Caller) -> bool { t.scope.len() == 0 || caller.scopes.contains(t.scope) }
+pub fn Caller.holds(c: Caller, scope: str) -> bool { scope.len() == 0 || c.scopes.contains(scope) }
 
 pub fn Call.using<I: std.Json>(call: Call, run: I -> Reply) -> Reply {
     let given: Result<I, std.json.Bad> = try std.json.decode<I>(call.arguments)
@@ -111,7 +114,7 @@ pub fn Tool.write(t: Tool, mut w: std.json.Writer) {
     put_raw(mut w, "inputSchema", t.input_schema)
     if t.output_schema.len() > 0 { put_raw(mut w, "outputSchema", t.output_schema) }
     t.hints.write(mut w)
-    if t.meta.len() > 0 { put_raw(mut w, "_meta", t.meta) }
+    t.write_meta(mut w)
     w.end_object()
 }
 

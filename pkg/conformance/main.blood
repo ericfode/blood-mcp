@@ -34,6 +34,7 @@ layer Desk: mcp.Tools {
             mcp.Tool { name: "test_missing_capability", description: "Needs sampling", client_needs: ["sampling"] },
             mcp.Tool { name: "json_schema_2020_12_tool", description: "Keeps every schema word", input_schema: WIDE_SCHEMA },
             mcp.tool<Visit>("visit_region", "Mirrors its argument in a header"),
+            plain("show_page", "Answers with a page").showing("ui://conformance/page").only_for(.Page),
         ]
     }
     fn call(call: mcp.Call) -> mcp.Reply {
@@ -54,8 +55,57 @@ layer Desk: mcp.Tools {
     }
 }
 
+@derive(std.Json)
+priv struct Row { pub id: str, pub templateTest: bool, pub data: str }
+
+layer Shelf: mcp.Resources {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Resource> {
+        [
+            mcp.Resource { uri: "test://static-text", name: "static-text", description: "A text", mime: "text/plain" },
+            mcp.Resource { uri: "test://static-binary", name: "static-binary", description: "A picture", mime: "image/png" },
+            mcp.page("ui://conformance/page", "page", mcp.PageRules { border: .Some(false) }),
+        ]
+    }
+    fn templates(_caller: mcp.Caller) -> Vec<mcp.Template> {
+        [mcp.Template { uri: "test://template/{id}/data", name: "row", description: "One row", mime: "application/json" }]
+    }
+    fn read(ask: mcp.Ask) -> mcp.Found {
+        let id = ask.value("id")
+        match ask.uri {
+            "test://static-text" => mcp.Found.text("This is the content of the static text resource."),
+            "test://static-binary" => mcp.Found.bytes(bytes(PIXEL)),
+            "ui://conformance/page" => mcp.Found.text("<!DOCTYPE html><title>Page</title><p>Hello"),
+            _ => mcp.Found.data<Row>(Row { id: id.clone(), templateTest: true, data: "Data for ID: $id" }),
+        }
+    }
+}
+
+layer Script: mcp.Prompts {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Prompt> {
+        [
+            mcp.Prompt { name: "test_simple_prompt", description: "Says one thing" },
+            mcp.Prompt { name: "test_prompt_with_arguments", description: "Says two things" }
+                .taking(mcp.PromptInput { name: "arg1", description: "The first" })
+                .taking(mcp.PromptInput { name: "arg2", description: "The second" }),
+            mcp.Prompt { name: "test_prompt_with_embedded_resource", description: "Holds a resource" }.taking(mcp.PromptInput { name: "resourceUri" }),
+            mcp.Prompt { name: "test_prompt_with_image", description: "Holds a picture" },
+        ]
+    }
+    fn write(r: mcp.Request) -> Vec<mcp.Message> {
+        match r.prompt {
+            "test_simple_prompt" => [mcp.Message.user("This is a simple prompt for testing.")],
+            "test_prompt_with_arguments" => [mcp.Message.user("Prompt with arguments: arg1='${r.value("arg1")}', arg2='${r.value("arg2")}'")],
+            "test_prompt_with_embedded_resource" => [
+                mcp.Message { content: .TextResource { uri: r.value("resourceUri"), mime: "text/plain", text: "Embedded resource content for testing." } },
+                mcp.Message.user("Please process the embedded resource above."),
+            ],
+            _ => [mcp.Message { content: picture() }, mcp.Message.user("Please analyze the image above.")],
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Desk, mcp_http.Gate.Open } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Desk, Shelf, Script, mcp_http.Gate.Open } {
         let given = std.os.args()
         let port = if given.len() > 0 { (try std.num.parse_u64(given[0])).ok() ?? 3000 } else { 3000 }
         let site = mcp_http.Site { server: mcp.Server { name: "blood-mcp-conformance", version: "0.1.0" } }

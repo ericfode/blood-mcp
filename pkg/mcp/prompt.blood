@@ -1,0 +1,89 @@
+namespace mcp
+
+pub struct Prompt {
+    pub name: str
+    pub title: str = ""
+    pub description: str = ""
+    pub inputs: Vec<PromptInput> = []
+    pub scope: str = ""
+    pub meta: str = ""
+}
+
+pub struct PromptInput {
+    pub name: str
+    pub description: str = ""
+    pub required: bool = true
+}
+
+pub struct Request {
+    pub prompt: str
+    pub values: Vec<(str, str)> = []
+    pub caller: Caller = Caller {}
+    pub version: Version = LATEST
+}
+
+@derive(Copy, Eq)
+pub enum Speaker { User, Assistant }
+
+pub struct Message {
+    pub speaker: Speaker = .User
+    pub content: Content
+}
+
+pub shareable service Prompts default Prompts.None {
+    fn offered() -> bool { true }
+    fn list(caller: Caller) -> Vec<Prompt>;
+    fn write(request: Request) -> Vec<Message>;
+}
+
+pub layer Prompts.None: Prompts {
+    fn offered() -> bool { false }
+    fn list(_caller: Caller) -> Vec<Prompt> { [] }
+    fn write(_request: Request) -> Vec<Message> { [] }
+}
+
+pub fn Message.user(text: str) -> Message { Message { content: .Text(text.clone()) } }
+
+pub fn Message.assistant(text: str) -> Message { Message { speaker: .Assistant, content: .Text(text.clone()) } }
+
+pub fn Request.value(r: Request, name: str) -> str { value_of(r.values, name) }
+
+pub fn Prompt.taking(move p: Prompt, move input: PromptInput) -> Prompt {
+    let inputs = move p.inputs
+    inputs.push(input)
+    Prompt { name: p.name, title: p.title, description: p.description, inputs, scope: p.scope, meta: p.meta }
+}
+
+fn Prompt.write(p: Prompt, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", p.name)
+    put_text(mut w, "title", p.title)
+    put_text(mut w, "description", p.description)
+    if p.inputs.len() > 0 {
+        w.key("arguments")
+        w.begin_array()
+        for input in p.inputs {
+            w.begin_object()
+            w.field_str("name", input.name)
+            put_text(mut w, "description", input.description)
+            w.field_bool("required", input.required)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if p.meta.len() > 0 { put_raw(mut w, "_meta", p.meta) }
+    w.end_object()
+}
+
+fn Message.write(m: Message, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("role", if m.speaker is .User { "user" } else { "assistant" })
+    w.key("content")
+    m.content.write(mut w)
+    w.end_object()
+}
+
+fn value_of(values: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in values { if k == name { return v.clone() } }
+    ""
+}

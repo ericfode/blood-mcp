@@ -43,7 +43,7 @@ priv fn body_of(s: Sent) -> str {
 priv fn ran(bug: Bug, s: Sent) -> Pick {
     let version = if bug is .IgnoresHeaders { s.body_version } else { s.header_version }
     let named = if bug is .IgnoresHeaders { s.body_tool } else { s.header_tool }
-    let a = provide { Shelf } {
+    let a = provide { Shelf, mcp.Resources.None, mcp.Prompts.None } {
         mcp.Server { name: "shelf", version: "1" }.receive(mcp.Caller {}, body_of(s), { name =>
             match name {
                 "MCP-Protocol-Version" => version.text(),
