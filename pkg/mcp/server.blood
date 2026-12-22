@@ -354,6 +354,7 @@ priv fn progress_token(params: str) -> Option<str> {
 priv fn expect_params(input_schema: str, arguments: str, header: str -> Option<str>) fails { Fault } {
     let marked: Vec<ParamHeader> = try { param_headers(input_schema)? } catch {
         std.json.Bad { .. } => fail Fault { status: 500, error: jsonrpc.RpcError.internal_error("The tool has a broken input schema") },
+        BadMark { why } => fail Fault { status: 500, error: jsonrpc.RpcError.internal_error("The tool has a broken input schema: $why") },
     }
     for p in marked {
         let name = "$PARAM_HEADER_PREFIX${p.name}"

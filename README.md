@@ -1,6 +1,6 @@
 # blood-mcp
 
-Model Context Protocol servers for [Blood](https://github.com/anomalyco/blood) 0.0.19: tools, resources, prompts and interactive pages over streamable HTTP, with input schemas made from Blood types. One endpoint serves the 2026-07-28 protocol and the three before it (2025-11-25, 2025-06-18, 2025-03-26).
+Model Context Protocol servers and clients for [Blood](https://github.com/anomalyco/blood) 0.0.19: tools, resources, prompts and interactive pages over streamable HTTP, with input schemas made from Blood types. Servers and clients speak the 2026-07-28 protocol and the three before it (2025-11-25, 2025-06-18, 2025-03-26).
 
 ```sh
 blood pkg add https://github.com/ericfode/blood-mcp --rev <commit> --path pkg/mcp
@@ -81,6 +81,34 @@ A field renamed for `std.Json` needs the same `rename` in `@mcp.Schema`. A brows
 
 Slow calls run on `Site.slow_calls` tasks of their own, four by default. Only a 2026-07-28 client that leaves stops its call: older versions say that a lost connection is no cancellation.
 
-Not here yet: sessions and notifications, and a client.
+## Client
 
-`bash gate.sh` runs the tests, the protocol model, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` from the official MCP conformance suite, and a page against the host library of `@modelcontextprotocol/ext-apps`.
+`pkg/mcp_client` is the protocol without I/O or capabilities, and `pkg/mcp_client_http` sends it with Blood's `http.Client`. Add both like the server packages.
+
+```blood
+priv fn add(url: str) -> str needs { http.Client } fails { mcp_client_http.Lost } {
+    provide { mcp_client_http.Listener.None } {
+        let remote = mcp_client_http.Remote.at(url, mcp_client.Client.new("caller", "1.0.0"))
+        remote.connect()?
+        defer remote.close()
+        let _ = remote.tools()?
+        remote.call_tool("add", r#"{"a":2,"b":3}"#)?.text
+    }
+}
+```
+
+| Entry point | Use |
+|---|---|
+| `Remote.connect` | asks for the newest protocol first and opens a session with an older server |
+| `Remote.tools` | every page of tools, and the names and reasons of those left out because their header marks are broken; call it before `call_tool`, because some tools need arguments in headers |
+| `Remote.call_tool(name, arguments)` | an `Outcome`: `text`, `structured`, `failed`, and `data<T>()` to decode it |
+| `Remote.ask(method, params)` | any other request; the result as JSON |
+| `mcp_client_http.Listener` | hears progress and notes, and answers what a server asks for, such as `elicitation/create` |
+| `Client.offering(capabilities)`, `.following()` | what the client can answer, and whether it asks for progress |
+| `mcp_client.Client`, `mcp_client.Ear` | the same without HTTP: letters to send, and what each answer means |
+
+Provide `http.Client.Bearer` around it for a token. `Lost.Unauthorized` holds the server's challenge. The timeouts are `Remote.timeout`: a call may take any time, but not stay silent for more than 60 seconds. One `Remote` makes one call at a time.
+
+Not here yet: change notifications, a server's own sessions, and the standing stream on which an older server may ask its client something outside a call.
+
+`bash gate.sh` runs the tests, the protocol models, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` and `conformance_client.txt` from the official MCP conformance suite, the client against servers that lose a session or cut a stream, and a page against the host library of `@modelcontextprotocol/ext-apps`.

@@ -1,0 +1,104 @@
+namespace mcp_client.client_tests
+
+@derive(std.Json, mcp.Schema)
+priv struct Place {
+    @mcp.Schema(header: "Region")
+    pub zone: str
+    pub size: Option<i64>
+}
+
+priv layer Desk: mcp.Tools {
+    fn list(_caller: mcp.Caller) -> Vec<mcp.Tool> { [mcp.tool<Place>("place", "Says the place")] }
+    fn call(call: mcp.Call) -> mcp.Reply { call.using<Place> { p => mcp.Reply.data<str>(p.zone) } }
+}
+
+priv fn post(letter: mcp_client.Letter) -> (u16, mcp_client.Reply) needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+    let answer = mcp.Server { name: "s", version: "1" }.receive(mcp.Caller {}, letter.body, { name => sent(letter, name) })
+    let ear = mcp_client.Ear.of(letter)
+    let _ = ear.hear(answer.body)
+    (answer.status, ear.reply)
+}
+
+priv fn sent(letter: mcp_client.Letter, name: str) -> Option<str> {
+    for (known, value) in letter.headers { if std.text.ascii_lower_str(known) == std.text.ascii_lower_str(name) { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn result(reply: mcp_client.Reply) -> str { match reply { .Result { json } => json.clone(), _ => "" } }
+
+priv fn ready() -> mcp_client.Client needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+    let c = mcp_client.Client.new("c", "1")
+    let (status, reply) = post(c.connect())
+    assert c.settle(status, "", reply) == .Ready
+    c
+}
+
+test "a client reads the tools of this library's server and calls one with its marked header" {
+    provide { Desk, mcp.Resources.None, mcp.Prompts.None } {
+        let c = ready()
+        let (_, listed) = post(c.ask("tools/list", "{}")?)
+        let offers = mcp_client.offers_in(result(listed))
+        assert offers.tools.len() == 1 && offers.tools[0].name == "place"
+        c.learn(offers.tools)
+        for zone in ["west", " padded ", "Zürich", "a\tb", "=?base64?eA==?=", ""] {
+            let letter = c.call_tool("place", "{\"zone\":${std.json.encode<str>(zone)}}")?
+            assert sent(letter, "Mcp-Param-Region") is .Some(_)
+            let (status, reply) = post(letter)
+            assert status == 200
+            assert mcp_client.outcome_in(result(reply)).data<str>()? == zone
+        }
+    }
+}
+
+priv fn property(mark: str) -> str { "{\"tools\":[{\"name\":\"good\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"bad\",\"inputSchema\":{\"type\":\"object\",$mark}}]}" }
+
+test "a tool with a broken header mark is left out and named" {
+    for mark in [
+        r#""properties":{"a":{"type":"string","x-mcp-header":""}}"#,
+        r#""properties":{"a":{"type":"number","x-mcp-header":"A"}}"#,
+        r#""properties":{"a":{"type":"object","x-mcp-header":"A"}}"#,
+        r#""properties":{"a":{"type":"string","x-mcp-header":"A B"}}"#,
+        r#""properties":{"a":{"type":"string","x-mcp-header":"Ä"}}"#,
+        r#""properties":{"a":{"type":"string","x-mcp-header":7}}"#,
+        r#""properties":{"a":{"type":"string","x-mcp-header":"A"},"b":{"type":"object","properties":{"c":{"type":"string","x-mcp-header":"a"}}}}"#,
+        r#""properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"A"}}}"#,
+        r#""anyOf":[{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}]"#,
+        r##""$defs":{"a":{"type":"string","x-mcp-header":"A"}}"##,
+    ] {
+        let offers = mcp_client.offers_in(property(mark))
+        assert offers.tools.len() == 1 && offers.refused.len() == 1 && offers.refused[0].0 == "bad"
+    }
+    let fine = mcp_client.offers_in(property(r#""properties":{"x-mcp-header":{"type":"string"},"b":{"type":"object","properties":{"c":{"type":"integer","x-mcp-header":"C"}}}},"default":{"x-mcp-header":1}"#))
+    assert fine.refused.len() == 0
+}
+
+test "a retry carries the answers and the state unchanged, under a new id, and nothing else does" {
+    provide { Desk, mcp.Resources.None, mcp.Prompts.None } {
+        let c = ready()
+        let first = c.call_tool("place", r#"{"zone":"w"}"#)?
+        let retry = c.again(first, [("confirm", r#"{"action":"accept"}"#)], .Some(r#""a \u0041 b""#))?
+        assert retry.id != first.id
+        assert retry.params.contains(r#""requestState":"a \u0041 b""#)
+        assert retry.params.contains(r#""inputResponses":{"confirm":{"action":"accept"}}"#)
+        let third = c.again(retry, [], .None)?
+        assert !third.params.contains("requestState") && !third.params.contains("inputResponses")
+        assert third.params.contains(r#""arguments":{"zone":"w"}"#)
+    }
+}
+
+test "an older server gets its session back, and only it hears that a request was given up" {
+    let c = mcp_client.Client.new("c", "1")
+    let _ = c.connect()
+    assert c.settle(404, "", .Nothing) is .Send { .. }
+    assert c.settle(200, "s1", .Result(r#"{"protocolVersion":"2025-06-18"}"#)) is .Send { .. }
+    assert c.settle(202, "", .Nothing) == .Ready
+    let letter = c.ask("tools/list", "{}")?
+    assert sent(letter, "mcp-session-id") == .Some("s1") && sent(letter, "mcp-protocol-version") == .Some("2025-06-18")
+    assert !letter.body.contains("_meta")
+    assert c.give_up(letter) is .Some(_)
+    provide { Desk, mcp.Resources.None, mcp.Prompts.None } {
+        let new = ready()
+        let asked = new.ask("tools/list", "{}")?
+        assert new.give_up(asked) is .None
+    }
+}

@@ -1,0 +1,143 @@
+namespace mcp_client.handshake_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, NeverTires, TakesAnyVersion, SkipsTheGreeting }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { New, NewTooOld, NewButStrange, Mixed, Unlike, NotNew, NotFound, Down, Locked, Opens { version: mcp.Version }, OpensStrange, Broken, Accepts, Ask, Restart }
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    pub client: mcp_client.Client
+    pub flying: str
+    pub sent: u64 = 1
+    pub greeted: bool = false
+    pub named: Vec<mcp.Version> = []
+    pub asked_early: bool = false
+    pub restarts: u64 = 0
+}
+
+@derive(Copy)
+priv struct Wire { priv bug: Bug }
+
+priv const MOST_LETTERS: u64 = 4
+
+impl verify.Named<Act> for Wire {
+    fn action_name(m: Wire, a: Act) -> str {
+        match a {
+            .New => "speaks_new",
+            .NewTooOld => "discovers_old_only",
+            .NewButStrange => "discovers_unknown_only",
+            .Mixed => "refuses_new_names_both",
+            .Unlike => "refuses_new_names_old",
+            .NotNew => "unknown_method",
+            .NotFound => "not_found",
+            .Down => "down",
+            .Locked => "locked",
+            .Opens { .. } => "opens",
+            .OpensStrange => "opens_strange",
+            .Broken => "broken",
+            .Accepts => "accepts",
+            .Ask => "ask",
+            .Restart => "restart",
+        }
+    }
+}
+
+priv fn refusal(supported: str) -> mcp_client.Reply { .Error { code: mcp.UNSUPPORTED_VERSION.to_i64(), message: "no", data: "{\"supported\":$supported}" } }
+
+priv fn reply_of(a: Act) -> (u16, mcp_client.Reply) {
+    match a {
+        .New => (200, .Result(r#"{"supportedVersions":["2026-07-28","2025-06-18"]}"#)),
+        .NewTooOld => (200, .Result(r#"{"supportedVersions":["2025-03-26","2025-06-18"]}"#)),
+        .NewButStrange => (200, .Result(r#"{"supportedVersions":["2031-01-01"]}"#)),
+        .Mixed => (400, refusal(r#"["2026-07-28","2025-11-25"]"#)),
+        .Unlike => (400, refusal(r#"["2025-06-18"]"#)),
+        .NotNew => (200, .Error { code: -32601, message: "no such method", data: "{}" }),
+        .Down => (503, .Nothing),
+        .Locked => (401, .Nothing),
+        .Opens { version } => (200, .Result("{\"protocolVersion\":\"${version.name()}\",\"capabilities\":{}}")),
+        .OpensStrange => (200, .Result(r#"{"protocolVersion":"2024-11-05"}"#)),
+        .Accepts => (202, .Nothing),
+        _ => (404, .Nothing),
+    }
+}
+
+priv fn names(a: Act) -> Vec<mcp.Version> {
+    match a {
+        .New => [mcp.Version.V20260728, mcp.Version.V20250618],
+        .Opens { version } => [version],
+        _ => [],
+    }
+}
+
+priv fn World.send(mut w: World, letter: mcp_client.Letter) {
+    w.flying = if letter.method.starts_with("notifications/") { "greeting" } else { letter.method.clone() }
+    w.sent += 1
+    if w.flying == "greeting" { w.greeted = true }
+}
+
+impl verify.Model<World, Act> for Wire {
+    fn init(m: Wire, mut out: Vec<World>) {
+        let client = mcp_client.Client.new("c", "1")
+        let first = client.connect()
+        out.push(World { client, flying: first.method })
+    }
+
+    fn actions(m: Wire, s: World, mut out: Vec<Act>) {
+        for a in [Act.New, Act.NewTooOld, Act.NewButStrange, Act.Mixed, Act.Unlike, Act.NotNew, Act.NotFound, Act.Down, Act.Locked, Act.OpensStrange, Act.Broken, Act.Accepts, Act.Ask] { out.push(a) }
+        for version in [mcp.Version.V20250326, mcp.Version.V20250618, mcp.Version.V20251125, mcp.Version.V20260728] { out.push(.Opens { version }) }
+        if s.restarts == 0 { out.push(.Restart) }
+    }
+
+    fn step(m: Wire, s: World, a: Act) -> Option<World> {
+        if s.sent > MOST_LETTERS { return .None }
+        let w = s.clone()
+        if a is .Ask {
+            if (try w.client.ask("tools/list", "{}")) is .Ok(_) { if s.flying.len() > 0 { w.asked_early = true } }
+            w.client = s.client.clone()
+            return if w == s { .None } else { .Some(w) }
+        }
+        if a is .Restart {
+            let first = w.client.connect()
+            return .Some(World { client: w.client, flying: first.method, restarts: 1 })
+        }
+        if s.flying.len() == 0 { return .None }
+        let (status, reply) = reply_of(if m.bug is .TakesAnyVersion && a is .OpensStrange { Act.Opens { version: mcp.Version.V20250326 } } else { a })
+        for v in names(a) { w.named.push(v) }
+        w.flying = ""
+        match w.client.settle(status, "", reply) {
+            .Send { letter } => {
+                w.send(letter)
+                if m.bug is .SkipsTheGreeting && w.flying == "greeting" {
+                    w.greeted = false
+                    w.flying = ""
+                    let _ = w.client.settle(202, "", .Nothing)
+                }
+            },
+            _ => (),
+        }
+        if m.bug is .NeverTires && a is .Mixed {
+            let first = w.client.connect()
+            w.send(first)
+        }
+        .Some(w)
+    }
+
+    fn check(m: Wire, s: World, mut out: Vec<verify.FailureId>) {
+        if s.asked_early { out.push(verify.FailureId.invariant("asks_only_when_ready", .Custom("order"))) }
+        if s.sent > MOST_LETTERS { out.push(verify.FailureId.invariant("agrees_or_stops", .Custom("progress"))) }
+        if !(s.client.phase() is .Ready) { return }
+        let version = s.client.agreed()
+        if !s.named.contains(version) { out.push(verify.FailureId.invariant("speaks_what_the_server_named", .Custom("version"))) }
+        if version.has_handshake() != s.greeted { out.push(verify.FailureId.invariant("greets_older_servers_only", .Custom("order"))) }
+    }
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> { verify.spec<Wire, World, Act>(Wire { bug }).try_explore(.{ name: "handshake" }).verdict }
+
+test "a client agrees on a version the server named, or stops" { explored(.None).assert_proved() }
+
+test "a client that never tires, takes any version or skips the greeting is caught" {
+    for bug in [Bug.NeverTires, Bug.TakesAnyVersion, Bug.SkipsTheGreeting] { assert explored(bug) is .Violated { .. } }
+}

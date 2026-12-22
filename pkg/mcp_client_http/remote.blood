@@ -1,0 +1,229 @@
+namespace mcp_client_http
+
+pub struct Remote {
+    pub url: str
+    pub client: mcp_client.Client
+    pub timeout: http.ClientTimeout = http.ClientTimeout.streaming()
+    pub most_bytes: u64 = 8_388_608
+    pub most_rounds: u64 = 8
+    pub most_pages: u64 = 100
+}
+
+pub shareable service Listener default Listener.None {
+    fn progress(done: f64, total: Option<f64>, message: str);
+    fn note(method: str, params: str);
+    fn answer(method: str, params: str) -> Option<str>;
+}
+
+pub layer Listener.None: Listener {
+    fn progress(_done: f64, _total: Option<f64>, _message: str) { () }
+    fn note(_method: str, _params: str) { () }
+    fn answer(_method: str, _params: str) -> Option<str> { .None }
+}
+
+pub enum Lost {
+    NotReady
+    Disagreed { why: str }
+    Unauthorized { status: u16, challenge: str }
+    Refused { code: i64, message: str, data: str }
+    Unanswered { method: str }
+    Status { status: u16, body: str }
+    TooLarge { most: u64 }
+    Cut
+    Network { why: str }
+}
+
+pub struct Catalog {
+    pub tools: Vec<mcp_client.Offer> = []
+    pub refused: Vec<(str, str)> = []
+}
+
+priv struct Got {
+    pub status: u16
+    pub session: str = ""
+    pub challenge: str = ""
+    pub excerpt: str = ""
+    pub reply: mcp_client.Reply = .Nothing
+}
+
+priv const READ_BYTES: u64 = 65_536
+priv const EXCERPT_BYTES: u64 = 512
+
+pub fn Remote.at(url: str, move client: mcp_client.Client) -> Remote { Remote { url: url.clone(), client } }
+
+pub fn Remote.connect(mut r: Remote) needs { http.Client, Listener } fails { Lost } {
+    let letter = r.client.connect()
+    loop {
+        let got = r.post(letter)?
+        match r.client.settle(got.status, got.session, got.reply) {
+            .Send { letter: next } => letter = next.clone(),
+            .Ready => return,
+            .Unauthorized => fail Lost.Unauthorized { status: got.status, challenge: got.challenge.clone() },
+            .Refused { why } => fail Lost.Disagreed { why: why.clone() },
+        }
+    }
+}
+
+pub fn Remote.ask(mut r: Remote, method: str, params: str) -> str needs { http.Client, Listener } fails { Lost } {
+    r.converse(method, params, false)?
+}
+
+pub fn Remote.tools(mut r: Remote) -> Catalog needs { http.Client, Listener } fails { Lost } {
+    let out = Catalog {}
+    let cursor: Option<str> = .None
+    for _ in 0..r.most_pages {
+        let page = mcp_client.offers_in(r.converse("tools/list", mcp_client.page_after(cursor), false)?)
+        r.client.learn(page.tools)
+        let more = page.more.clone()
+        for t in page.tools { out.tools.push(t.clone()) }
+        for x in page.refused { out.refused.push(x.clone()) }
+        if more is .None || more == cursor { return out }
+        cursor = more
+    }
+    out
+}
+
+pub fn Remote.call_tool(mut r: Remote, name: str, arguments: str) -> mcp_client.Outcome needs { http.Client, Listener } fails { Lost } {
+    mcp_client.outcome_in(r.converse("tools/call", mcp_client.tool_params(name, arguments), true)?)
+}
+
+pub fn Remote.close(mut r: Remote) needs { http.Client } {
+    let session = r.client.session()
+    if session.len() > 0 {
+        let sent: Result<http.ClientResponse, Lost> = try r.end(session)
+        if sent is .Err(_) { () }
+    }
+}
+
+priv fn Remote.converse(mut r: Remote, method: str, params: str, marked: bool) -> str needs { http.Client, Listener } fails { Lost } {
+    let letter = r.write(method, params)?
+    let fresh_marks = false
+    let fresh_session = false
+    for _ in 0..r.most_rounds {
+        let got = r.post(letter)?
+        if got.status == 404 && r.client.session().len() > 0 && !fresh_session {
+            fresh_session = true
+            r.connect()?
+            letter = r.write(method, params)?
+            continue
+        }
+        if got.status == 401 || (got.status == 403 && got.challenge.len() > 0) { fail Lost.Unauthorized { status: got.status, challenge: got.challenge.clone() } }
+        match got.reply {
+            .Result { json } => return json.clone(),
+            .Wants { wants, state } => {
+                let answers: Vec<(str, str)> = []
+                for w in wants {
+                    let .Some(json) = Listener.answer(w.method, w.params) else { fail Lost.Unanswered { method: w.method.clone() } }
+                    answers.push((w.key.clone(), json))
+                }
+                letter = try { r.client.again(letter, answers, state)? } catch { mcp_client.NotReady {} => fail Lost.NotReady }
+            },
+            .Error { code, message, data } => {
+                if code != mcp.HEADER_MISMATCH.to_i64() || !marked || fresh_marks { fail Lost.Refused { code, message: message.clone(), data: data.clone() } }
+                fresh_marks = true
+                let _ = r.tools()?
+                letter = r.write(method, params)?
+            },
+            .Nothing => if got.status >= 300 { fail Lost.Status { status: got.status, body: got.excerpt.clone() } } else { fail Lost.Cut },
+        }
+    }
+    fail Lost.Unanswered { method: method.clone() }
+}
+
+priv fn Remote.write(mut r: Remote, method: str, params: str) -> mcp_client.Letter fails { Lost } {
+    try { r.client.ask(method, params)? } catch { mcp_client.NotReady {} => fail Lost.NotReady }
+}
+
+priv fn Remote.request(r: Remote, method: http.Method, headers: Vec<(str, str)>) -> http.ClientRequest fails { Lost } {
+    let req = http.ClientRequest { method, url: r.url.clone(), timeout: r.timeout, max_response_bytes: r.most_bytes }
+    try {
+        req.headers.set("Accept", "application/json, text/event-stream")?
+        for (name, value) in headers { req.headers.set(name, value)? }
+    } catch { _ => fail Lost.Network { why: "a header cannot be sent" } }
+    req
+}
+
+priv fn Remote.end(r: Remote, session: str) -> http.ClientResponse needs { http.Client } fails { Lost } {
+    let req = r.request(http.Method.Delete, [(mcp_client.SESSION_HEADER, session.clone()), (mcp.VERSION_HEADER, r.client.agreed().name())])?
+    try { http.Client.execute(req)? } catch { err => fail lost(err) }
+}
+
+priv fn Remote.post(r: Remote, letter: mcp_client.Letter) -> Got needs { http.Client, Listener } fails { Lost } {
+    try { r.exchange(letter)? } catch {
+        err => {
+            if err is .Network { .. } { if r.client.give_up(letter) is .Some(word) { r.tell(word) } }
+            fail err
+        },
+    }
+}
+
+priv fn Remote.tell(r: Remote, letter: mcp_client.Letter) needs { http.Client } {
+    let sent: Result<http.ClientResponse, Lost> = try r.deliver(letter)
+    if sent is .Err(_) { () }
+}
+
+priv fn Remote.deliver(r: Remote, letter: mcp_client.Letter) -> http.ClientResponse needs { http.Client } fails { Lost } {
+    let req = r.request(http.Method.Post, letter.headers)?.with_json_body(letter.body)
+    try { http.Client.execute(req)? } catch { err => fail lost(err) }
+}
+
+priv fn Remote.exchange(r: Remote, letter: mcp_client.Letter) -> Got needs { http.Client, Listener } fails { Lost } {
+    let req = r.request(http.Method.Post, letter.headers)?.with_json_body(letter.body)
+    let opened = try { http.Client.open(req)? } catch { err => fail lost(err) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    let got = Got { status, session: headers.get(mcp_client.SESSION_HEADER) ?? "", challenge: headers.get("WWW-Authenticate") ?? "" }
+    let kind = std.text.ascii_lower_str(headers.get("Content-Type") ?? "")
+    let ear = mcp_client.Ear.of(letter)
+    if kind.starts_with("text/event-stream") { r.follow(mut body, mut ear)? } else {
+        let text = r.read_all(mut body)?
+        if kind.starts_with("application/json") { r.heed(ear.hear(text)) }
+        got.excerpt = text[0..std.text.floor_char_boundary(text, EXCERPT_BYTES)].clone()
+    }
+    got.reply = move ear.reply
+    got
+}
+
+priv fn Remote.read_all(r: Remote, mut body: http.BodyHandle) -> str needs { http.Client } fails { Lost } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = try { http.Client.read_body(mut body, READ_BYTES)? } catch { err => fail lost(err) }
+        if out.len() + chunk.data.len() > r.most_bytes { fail Lost.TooLarge { most: r.most_bytes } }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done { return std.bytes.to_str(out) ?? "" }
+    }
+}
+
+priv fn Remote.follow(r: Remote, mut body: http.BodyHandle, mut ear: mcp_client.Ear) needs { http.Client, Listener } fails { Lost } {
+    let events = http.SseParser.new()
+    while !ear.done() {
+        let chunk = try { http.Client.read_body(mut body, READ_BYTES)? } catch { err => fail lost(err) }
+        let at: u64 = 0
+        loop {
+            let event = try { events.step(chunk.data.view_of(), mut at)? } catch { http.BadReply { .. } => fail Lost.TooLarge { most: http.SSE_DATA_MAX } }
+            let .Some(e) = event else { break }
+            if e.event == "message" && e.data.len() > 0 { r.heed(ear.hear(e.data)) }
+        }
+        if chunk.done { return }
+    }
+}
+
+priv fn Remote.heed(r: Remote, asides: Vec<mcp_client.Aside>) needs { http.Client, Listener } {
+    for aside in asides {
+        match aside {
+            .Progress { done, total, message } => Listener.progress(done, total, message),
+            .Note { method, params } => Listener.note(method, params),
+            .Asked { id, method, params } => {
+                let result: Option<str> = if method == "ping" { .Some("{}") } else { Listener.answer(method, params) }
+                r.tell(r.client.answer(id, result))
+            },
+        }
+    }
+}
+
+priv fn lost(err: http.ClientError) -> Lost {
+    match err {
+        .Response { kind: .BodyTooLarge { max, .. }, .. } => .TooLarge { most: max },
+        _ => .Network { why: err.describe() },
+    }
+}

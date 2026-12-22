@@ -1,0 +1,77 @@
+namespace mcp_client
+
+@derive(Eq, Ord, Hash)
+pub enum Reply {
+    Nothing
+    Result { json: str }
+    Wants { wants: Vec<Want>, state: Option<str> }
+    Error { code: i64, message: str, data: str }
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Want {
+    pub key: str
+    pub method: str
+    pub params: str
+}
+
+pub enum Aside {
+    Progress { done: f64, total: Option<f64>, message: str }
+    Note { method: str, params: str }
+    Asked { id: str, method: str, params: str }
+}
+
+@derive(Eq, Ord, Hash)
+pub struct Ear {
+    id: u64
+    pub reply: Reply = .Nothing
+}
+
+pub fn Ear.of(letter: Letter) -> Ear { Ear { id: letter.id } }
+
+pub fn Ear.done(e: Ear) -> bool { !(e.reply is .Nothing) }
+
+pub fn Ear.hear(mut e: Ear, message: str) -> Vec<Aside> {
+    let out: Vec<Aside> = []
+    for one in messages_in(message) {
+        if e.done() { break }
+        if (try jsonrpc.parse_message(one)) is .Ok(m) { e.take(m, mut out) }
+    }
+    out
+}
+
+priv fn Ear.take(mut e: Ear, m: jsonrpc.Message, mut out: Vec<Aside>) {
+    match m {
+        .Response { response } => e.settle(response),
+        .Request { request } => out.push(.Asked { id: id_json(request.id), method: request.method.clone(), params: request.params.clone() ?? "{}" }),
+        .Notification { notification } => {
+            let params = notification.params.clone() ?? "{}"
+            if notification.method != "notifications/progress" { out.push(.Note { method: notification.method.clone(), params }) } else if progress_in(params, e.id) is .Some(p) { out.push(p) }
+        },
+    }
+}
+
+priv fn Ear.settle(mut e: Ear, r: jsonrpc.Response) {
+    let mine = r.id.as_i64() == .Some(e.id.to_i64())
+    match r.outcome {
+        .Result(json) if mine => e.reply = if text_in(json, "resultType") == .Some("input_required") { wanted(json) } else { .Result(json.clone()) },
+        .Error(error) if mine || r.id is .Null => e.reply = .Error { code: error.code.to_i64(), message: error.message.clone(), data: error.data.clone() ?? "{}" },
+        _ => (),
+    }
+}
+
+priv fn wanted(json: str) -> Reply {
+    let wants: Vec<Want> = []
+    for (key, ask) in fields_of(object_in(json, "inputRequests")) {
+        wants.push(Want { key: key.clone(), method: text_in(ask, "method") ?? "", params: object_in(ask, "params") })
+    }
+    .Wants { wants, state: raw_in(json, "requestState") }
+}
+
+priv fn progress_in(params: str, id: u64) -> Option<Aside> {
+    try {
+        let c = std.json.Cursor.new(params)
+        if raw_in(params, "progressToken") != .Some("$id") { return .None }
+        .Some(.Progress { done: c.f64_or("progress", 0.0)?, total: c.opt_f64("total")?, message: c.str_or("message", "")? })
+    } catch { std.json.Bad { .. } => .None }
+}

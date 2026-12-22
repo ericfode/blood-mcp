@@ -1,0 +1,10 @@
+Package {
+    name: "mcp_client"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "mcp", caps: [] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+}

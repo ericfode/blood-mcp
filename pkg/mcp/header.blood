@@ -14,6 +14,8 @@ pub struct ParamHeader {
     pub name: str
 }
 
+pub struct BadMark { pub why: str }
+
 pub fn encode_header(value: str) -> str {
     if is_plain(value) { return value.clone() }
     let out = ENCODED_START.clone()
@@ -30,9 +32,9 @@ pub fn decode_header(raw: str) -> Option<str> {
     try { .Some(std.text.from_utf8(std.enc.base64_decode_vec(inner, .Standard)?)?) } catch { std.Malformed { .. } => .None }
 }
 
-pub fn param_headers(input_schema: str) -> Vec<ParamHeader> fails { std.json.Bad } {
+pub fn param_headers(input_schema: str) -> Vec<ParamHeader> fails { std.json.Bad, BadMark } {
     let out: Vec<ParamHeader> = []
-    collect_headers(std.json.Cursor.new(input_schema), [], mut out)?
+    collect_headers(std.json.Cursor.new(input_schema), .Some([]), mut out)?
     out
 }
 
@@ -60,18 +62,64 @@ priv fn is_visible(value: str) -> bool {
     true
 }
 
-priv fn is_plain(value: str) -> bool { is_visible(value) && value.trim().len() == value.len() && !is_encoded(value) }
+priv fn is_plain(value: str) -> bool { is_visible(value) && !value.contains("\t") && value.trim().len() == value.len() && !is_encoded(value) }
 
-priv fn collect_headers(node: std.json.Cursor, path: Vec<str>, mut out: Vec<ParamHeader>) fails { std.json.Bad } {
-    let .Some(properties) = node.opt_field("properties")? else { return }
-    while properties.next_field()? is .Some(f) {
-        let inner = path.clone()
-        inner.push(f.key_str()?)
-        if f.value.kind()? is .Object {
-            if f.value.opt_str("x-mcp-header")? is .Some(name) { out.push(ParamHeader { path: inner.clone(), name }) }
-            collect_headers(f.value, inner, mut out)?
+priv fn collect_headers(node: std.json.Cursor, place: Option<Vec<str>>, mut out: Vec<ParamHeader>) fails { std.json.Bad, BadMark } {
+    let parts = node
+    if node.kind()? is .Array {
+        while parts.next_elem()? is .Some(part) { collect_headers(part, .None, mut out)? }
+        return
+    }
+    if !(node.kind()? is .Object) { return }
+    while parts.next_field()? is .Some(f) {
+        match (f.key_str()?, place) {
+            ("x-mcp-header", _) => fail BadMark { why: "a header is marked where no argument can be read" },
+            ("default" | "const" | "enum" | "examples", _) => (),
+            ("properties", .Some(path)) => collect_properties(f.value, path, mut out)?,
+            ("properties" | "$$defs" | "definitions" | "patternProperties", _) => {
+                while f.value.next_field()? is .Some(inner) { collect_headers(inner.value, .None, mut out)? }
+            },
+            _ => collect_headers(f.value, .None, mut out)?,
         }
     }
+}
+
+priv fn collect_properties(properties: std.json.Cursor, path: Vec<str>, mut out: Vec<ParamHeader>) fails { std.json.Bad, BadMark } {
+    if !(properties.kind()? is .Object) { return }
+    let parts = properties
+    while parts.next_field()? is .Some(f) {
+        if !(f.value.kind()? is .Object) { continue }
+        let inner = path.clone()
+        inner.push(f.key_str()?)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        let kept = f.value
+        while kept.next_field()? is .Some(part) {
+            let key = part.key_str()?
+            if key != "x-mcp-header" { w.field_raw(key, std.bytes.to_str(part.value.raw()?) ?? "null")? }
+        }
+        w.end_object()
+        if f.value.opt_field("x-mcp-header")? is .Some(mark) {
+            if !(mark.kind()? is .Str) { fail BadMark { why: "the header of ${inner[inner.len() - 1]} is not a string" } }
+            out.push(checked_mark(f.value, inner.clone(), mark.as_str()?, out)?)
+        }
+        let rest = w.finish()
+        collect_headers(std.json.Cursor.new(rest), .Some(inner), mut out)?
+    }
+}
+
+priv fn checked_mark(property: std.json.Cursor, path: Vec<str>, name: str, known: Vec<ParamHeader>) -> ParamHeader fails { std.json.Bad, BadMark } {
+    let argument = path[path.len() - 1]
+    if name.len() == 0 { fail BadMark { why: "the header of $argument has no name" } }
+    for i in 0..name.len() { if !is_token_byte(name.byte(i)) { fail BadMark { why: "the header of $argument is not a header name" } } }
+    let kind = match property.opt_field("type")? { .Some(t) => if t.kind()? is .Str { t.as_str()? } else { "" }, .None => "" }
+    if kind != "integer" && kind != "string" && kind != "boolean" { fail BadMark { why: "the header of $argument needs the type integer, string or boolean" } }
+    for k in known { if std.text.ascii_lower_str(k.name) == std.text.ascii_lower_str(name) { fail BadMark { why: "two arguments share the header $name" } } }
+    ParamHeader { path: path.clone(), name: name.clone() }
+}
+
+priv fn is_token_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || "!#$$%&'*+-.^_`|~".contains(std.bytes.to_str([c]) ?? " ")
 }
 
 priv fn value_at(node: std.json.Cursor, path: Vec<str>, step: u64) -> Option<str> fails { std.json.Bad } {

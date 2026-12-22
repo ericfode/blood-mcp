@@ -1,0 +1,69 @@
+namespace mcp_client
+
+pub struct Offer {
+    pub name: str
+    pub title: str = ""
+    pub description: str = ""
+    pub input_schema: str = "{}"
+    pub output_schema: str = ""
+    pub json: str = "{}"
+    marks: Vec<mcp.ParamHeader> = []
+}
+
+pub struct Offers {
+    pub tools: Vec<Offer> = []
+    pub refused: Vec<(str, str)> = []
+    pub more: Option<str> = .None
+}
+
+pub struct Outcome {
+    pub text: str = ""
+    pub structured: str = ""
+    pub failed: bool = false
+    pub json: str = "{}"
+}
+
+pub fn offers_in(result: str) -> Offers {
+    let out = Offers { more: text_in(result, "nextCursor") }
+    for json in items_in(result, "tools") {
+        let name = text_in(json, "name") ?? ""
+        let schema = object_in(json, "inputSchema")
+        let marks: Result<Vec<mcp.ParamHeader>, str> = try { .Ok(mcp.param_headers(schema)?) } catch {
+            std.json.Bad { .. } => .Err("its input schema is not valid JSON"),
+            mcp.BadMark { why } => .Err(why),
+        }
+        match marks {
+            .Err(why) => out.refused.push((name, why)),
+            .Ok(marks) => out.tools.push(Offer {
+                name, title: text_in(json, "title") ?? "", description: text_in(json, "description") ?? "",
+                input_schema: schema, output_schema: raw_in(json, "outputSchema") ?? "", json: json.clone(), marks,
+            }),
+        }
+    }
+    out
+}
+
+pub fn outcome_in(result: str) -> Outcome {
+    let texts: Vec<str> = []
+    for part in items_in(result, "content") { if text_in(part, "type") == .Some("text") { texts.push(text_in(part, "text") ?? "") } }
+    Outcome { text: std.text.join(texts, "\n"), structured: raw_in(result, "structuredContent") ?? "", failed: raw_in(result, "isError") == .Some("true"), json: result.clone() }
+}
+
+pub fn Outcome.data<T: std.Json>(o: Outcome) -> T fails { std.json.Bad } { std.json.decode<T>(if o.structured.len() > 0 { o.structured } else { o.text })? }
+
+pub fn tool_params(name: str, arguments: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    put_json(mut w, "arguments", arguments)
+    w.end_object()
+    w.finish()
+}
+
+pub fn page_after(cursor: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if cursor is .Some(c) { w.field_str("cursor", c) }
+    w.end_object()
+    w.finish()
+}

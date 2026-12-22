@@ -1,0 +1,57 @@
+namespace mcp_client
+
+fn text_in(json: str, name: str) -> Option<str> {
+    try { std.json.Cursor.new(json).opt_str(name)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn raw_in(json: str, name: str) -> Option<str> {
+    try {
+        let .Some(c) = std.json.Cursor.new(json).opt_field(name)? else { return .None }
+        if c.kind()? is .Null { .None } else { (try std.bytes.to_str(c.raw()?)).ok() }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+fn object_in(json: str, name: str) -> str {
+    let raw = raw_in(json, name) ?? "{}"
+    if raw.starts_with("{") { raw } else { "{}" }
+}
+
+fn has_field(json: str, name: str) -> bool { raw_in(json, name) is .Some(_) }
+
+fn items_in(json: str, name: str) -> Vec<str> { elements(raw_in(json, name) ?? "[]") }
+
+fn texts_in(json: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_in(json, name) { if (try std.json.decode<str>(item)) is .Ok(text) { out.push(text.clone()) } }
+    out
+}
+
+fn messages_in(message: str) -> Vec<str> { if message.trim().starts_with("[") { elements(message) } else { [message.clone()] } }
+
+fn fields_of(json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(f) { out.push((f.key_str()?, std.bytes.to_str(f.value.raw()?) ?? "null")) }
+        out
+    } catch { std.json.Bad { .. } => [] }
+}
+
+fn put_json(mut w: std.json.Writer, name: str, json: str) {
+    try { w.field_raw(name, json)? } catch { std.json.Bad { .. } => w.field_null(name) }
+}
+
+fn id_json(id: jsonrpc.Id) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(id, mut out)
+    std.bytes.to_str(out) ?? "null"
+}
+
+priv fn elements(array: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let c = std.json.Cursor.new(array)
+        while c.next_elem()? is .Some(e) { out.push(std.bytes.to_str(e.raw()?) ?? "null") }
+        out
+    } catch { std.json.Bad { .. } => [] }
+}
