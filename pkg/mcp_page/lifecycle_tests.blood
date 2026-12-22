@@ -1,0 +1,130 @@
+namespace mcp_page.lifecycle_tests
+
+@derive(Copy, Eq)
+priv enum Bug { None, TalksEarly, AnswersAgain, ForgetsAtClose }
+
+@derive(Eq, Ord, Hash)
+priv struct World {
+    pub view: mcp_page.View
+    pub announced: bool = false
+    pub asked: u64 = 0
+    pub dropped: Vec<u64> = []
+    pub told: Vec<u64> = []
+    pub early: bool = false
+    pub late: bool = false
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act {
+    Accept
+    Reject
+    Call
+    Drop { id: u64 }
+    Reply { id: u64 }
+    Fail { id: u64 }
+    Ping
+    Input
+    Leave
+    Close
+}
+
+@derive(Copy)
+priv struct Host { priv bug: Bug }
+
+priv const MOST: u64 = 2
+
+impl verify.Named<Act> for Host {
+    fn action_name(m: Host, a: Act) -> str {
+        match a {
+            .Accept => "accept",
+            .Reject => "reject",
+            .Call => "call",
+            .Drop { .. } => "drop",
+            .Reply { .. } => "reply",
+            .Fail { .. } => "fail",
+            .Ping => "ping",
+            .Input => "input",
+            .Leave => "leave",
+            .Close => "close",
+        }
+    }
+}
+
+priv fn World.take(mut w: World, events: Vec<mcp_page.Event>) {
+    for e in events { match e { .Answered { id, .. } | .Failed { id, .. } => w.told.push(id), _ => () } }
+}
+
+priv fn World.drain(mut w: World, was: mcp_page.Phase) {
+    for message in w.view.to_send() {
+        if was is .Closed || was is .Refused { w.late = true }
+        let opening = message.contains("ui/initialize")
+        let reply = message.contains("\"result\":") || message.contains("\"error\":")
+        if message.contains("ui/notifications/initialized") { w.announced = true } else if !opening && !reply && !w.announced { w.early = true }
+    }
+}
+
+impl verify.Model<World, Act> for Host {
+    fn init(m: Host, mut out: Vec<World>) { out.push(World { view: mcp_page.View.open("p", "1") }) }
+
+    fn actions(m: Host, s: World, mut out: Vec<Act>) {
+        for a in [Act.Accept, Act.Reject, Act.Ping, Act.Input, Act.Leave, Act.Close] { out.push(a) }
+        if s.asked < MOST { out.push(.Call) }
+        for id in 1..MOST + 2 {
+            out.push(.Drop { id })
+            if s.told.len() <= MOST { out.push(.Reply { id }) }
+            out.push(.Fail { id })
+        }
+    }
+
+    fn step(m: Host, s: World, a: Act) -> Option<World> {
+        let w = s.clone()
+        let was = w.view.phase()
+        if m.bug is .TalksEarly && was is .Opening && a is .Call { w.view = opened_silently() }
+        let before = w.view.clone()
+        match a {
+            .Accept => w.take(w.view.receive(r#"{"jsonrpc":"2.0","id":0,"result":{"hostCapabilities":{"serverTools":{}}}}"#)),
+            .Reject => w.take(w.view.receive(r#"{"jsonrpc":"2.0","id":0,"error":{"code":1,"message":"no"}}"#)),
+            .Call => if (try w.view.call_tool("t", "{}")).is_ok() { w.asked += 1 },
+            .Drop { id } => if w.view.give_up(id) { w.dropped.push(id) },
+            .Reply { id } => w.take(w.view.receive("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}")),
+            .Fail { id } => w.take(w.view.receive("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":1,\"message\":\"no\"}}")),
+            .Ping => w.take(w.view.receive(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#)),
+            .Input => w.take(w.view.receive(r#"{"jsonrpc":"2.0","method":"ui/notifications/tool-input","params":{}}"#)),
+            .Leave => {
+                let events = w.view.receive(r#"{"jsonrpc":"2.0","id":"x","method":"ui/resource-teardown","params":{}}"#)
+                if !(m.bug is .ForgetsAtClose) { w.take(events) }
+            },
+            .Close => { let _ = w.view.closed() },
+        }
+        if m.bug is .AnswersAgain && a is .Reply { .. } { w.view = before }
+        w.drain(was)
+        if w == s { .None } else { .Some(w) }
+    }
+
+    fn check(m: Host, s: World, mut out: Vec<verify.FailureId>) {
+        if s.early { out.push(verify.FailureId.invariant("quiet_until_ready", .Custom("order"))) }
+        if s.late { out.push(verify.FailureId.invariant("quiet_after_close", .Custom("order"))) }
+        for id in 1..s.asked + 1 {
+            let told = [ t for t in s.told if t == id ].len()
+            let dropped = s.dropped.contains(id)
+            if told > 1 || (told > 0 && dropped) { out.push(verify.FailureId.invariant("one_answer", .Custom("answers"))) }
+            if s.view.phase() is .Closed && told == 0 && !dropped { out.push(verify.FailureId.invariant("no_call_left_open", .Custom("answers"))) }
+        }
+        for id in s.told { if id > s.asked { out.push(verify.FailureId.invariant("answers_what_was_asked", .Custom("answers"))) } }
+    }
+}
+
+priv fn opened_silently() -> mcp_page.View {
+    let v = mcp_page.View.open("p", "1")
+    let _ = v.receive(r#"{"jsonrpc":"2.0","id":0,"result":{"hostCapabilities":{"serverTools":{}}}}"#)
+    let _ = v.to_send()
+    v
+}
+
+priv fn explored(bug: Bug) -> verify.Proof<Act> { verify.spec<Host, World, Act>(Host { bug }).try_explore(.{ name: "page" }).verdict }
+
+test "every call gets one answer, and a page is quiet before it is ready and after it closed" { explored(.None).assert_proved() }
+
+test "a page that talks early, answers again or forgets a call is caught" {
+    for bug in [Bug.TalksEarly, Bug.AnswersAgain, Bug.ForgetsAtClose] { assert explored(bug) is .Violated { .. } }
+}

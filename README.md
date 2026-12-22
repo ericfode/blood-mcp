@@ -60,14 +60,19 @@ pub fn main() fails { std.sys.IoError, mcp_http.ServeError } {
 | `mcp.page(uri, name, rules)` | the resource for an interactive page; `PageRules` states the origins and permissions it needs |
 | `Tool.showing(uri)`, `.only_for(.Page)` | the page that shows a tool's result, and tools that only the page calls |
 | `Caller.side` | whether the model or the page sent the request; a gate that can tell sets it |
+| `mcp_page.View` | the page's own end of the bridge to its host, for a page written in Blood; needs no capability |
 | `mcp.audit(caller)` | what does not fit together, such as a tool that shows a missing page; call it in a test |
 | `mcp_http.Site.serve` | a whole server on a bound socket |
 | `mcp_http.Site.answer` | one request to one response, for a server that has its own routes |
 | `mcp_http.Gate` | decides who the caller is from the request; `Gate.Open` lets everyone in |
 | `mcp.Server.receive` | the protocol without HTTP: caller, body and a header lookup in, status and body out |
 
-A template value is decoded, so it can hold `/` and `..`: check it before you use it as a path. A field renamed for `std.Json` needs the same `rename` in `@mcp.Schema`. A browser page may call the server only from this machine or from an address in `Site.origins`.
+A template value is decoded, so it can hold `/` and `..`: check it before you use it as a path.
 
-Not here yet: progress and cancellation, sessions and notifications, a client, and the page's own end of the bridge.
+`mcp_page.View` does no messaging itself. Give each message from the host to `receive`, act on the events it returns, and post what `to_send` holds. A page may call tools after `Opened`, and answers `Closing` with `closed`. In a browser, take messages only from the parent window.
 
-`bash gate.sh` runs the tests, the protocol model, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` from the official MCP conformance suite.
+A field renamed for `std.Json` needs the same `rename` in `@mcp.Schema`. A browser page may call the server only from this machine or from an address in `Site.origins`.
+
+Not here yet: progress and cancellation, sessions and notifications, and a client.
+
+`bash gate.sh` runs the tests, the protocol model, `check` and `lint`. `bash conformance.sh` runs the scenarios in `conformance.txt` from the official MCP conformance suite, and a page against the host library of `@modelcontextprotocol/ext-apps`.
