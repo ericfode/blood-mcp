@@ -4,7 +4,19 @@ Model Context Protocol servers for [Blood](https://github.com/anomalyco/blood) 0
 
 ```sh
 blood pkg add github:ericfode/blood-mcp@v0.1.0 --path pkg/mcp
-blood pkg add github:ericfode/blood-mcp@v0.1.0 --path pkg/mcp_http
+```
+
+`pkg/mcp` is the protocol and needs no capability. To serve it over HTTP, add `pkg/mcp_http` the same way, with `http` as a direct dependency:
+
+```
+Dep { name: "mcp_http", source: .Git { url: "https://github.com/ericfode/blood-mcp", tag: "v0.1.0", path: "pkg/mcp_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+
+grants: [
+    Grant { via: ["http", "schedule"], caps: [.Clock] }
+    Grant { via: ["http", "tls"], caps: [.Fs] }
+    Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+]
 ```
 
 ```blood
