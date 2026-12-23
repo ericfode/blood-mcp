@@ -1,0 +1,12 @@
+namespace mcp
+
+test "an acknowledgement and a change notice keep their bytes" {
+    let crowd = Crowd.of(1)
+    let interest = Interest { tools: true, prompts: true, resources: true, uris: ["a://é\"b", "b://b"] }
+    let stream = crowd.listen("\"r\\\"1\"", interest) ?? 0
+    let greeting = if crowd.take(stream, 100_000) is .Some(taken) { taken.text.clone() } else { "" }
+    assert greeting == "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"r\\\"1\"},\"notifications\":{\"toolsListChanged\":true,\"promptsListChanged\":true,\"resourcesListChanged\":true,\"resourceSubscriptions\":[\"a://é\\\"b\",\"b://b\"]}}}\n\n"
+    assert crowd.announce(.Resource("a://é\"b"))
+    let notice = if crowd.take(stream, 100_000) is .Some(taken) { taken.text.clone() } else { "" }
+    assert notice == "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"r\\\"1\"},\"uri\":\"a://é\\\"b\"}}\n\n"
+}

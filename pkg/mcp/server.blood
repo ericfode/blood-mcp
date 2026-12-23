@@ -47,6 +47,34 @@ priv struct Fault {
     priv challenge: str = ""
 }
 
+@derive(Copy, Eq, std.Name, std.FromName)
+priv enum Method {
+    Initialize
+    Ping
+    @std.Name(text: "server/discover")
+    Discover
+    @std.Name(text: "tools/list")
+    ToolsList
+    @std.Name(text: "tools/call")
+    ToolsCall
+    @std.Name(text: "resources/list")
+    ResourcesList
+    @std.Name(text: "resources/templates/list")
+    TemplatesList
+    @std.Name(text: "resources/read")
+    ResourceRead
+    @std.Name(text: "resources/subscribe")
+    Subscribe
+    @std.Name(text: "resources/unsubscribe")
+    Unsubscribe
+    @std.Name(text: "subscriptions/listen")
+    Listen
+    @std.Name(text: "prompts/list")
+    PromptsList
+    @std.Name(text: "prompts/get")
+    PromptGet
+}
+
 priv struct Asked {
     priv version: Version
     priv client: str = ""
@@ -81,10 +109,34 @@ pub fn Server.everything(s: Server) -> Interest needs { Tools, Resources, Prompt
     Interest { tools: s.announces && Tools.offered(), prompts: s.announces && Prompts.offered(), resources: s.announces && Resources.offered() }
 }
 
-pub fn watched(id: str) -> Answer { Answer { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" } }
+pub fn watched(id: str) -> Answer { Answer { status: 200, body: std.json.encode(Replied { jsonrpc: "2.0", id: id.clone(), result: "{}" }) } }
 
 pub fn unheard(id: str, why: str) -> Answer {
-    Answer { status: 200, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${jsonrpc.ERR_INVALID_REQUEST},\"message\":${std.json.encode<str>(why)}}}" }
+    let error = Unheard { code: jsonrpc.ERR_INVALID_REQUEST.to_i64(), message: why.clone() }
+    Answer { status: 200, body: std.json.encode(Refusal { jsonrpc: "2.0", id: id.clone(), error }) }
+}
+
+@derive(std.Json)
+struct Replied {
+    pub jsonrpc: str
+    @std.Json(raw: true)
+    pub id: str
+    @std.Json(raw: true)
+    pub result: str
+}
+
+@derive(std.Json)
+priv struct Unheard {
+    code: i64
+    message: str
+}
+
+@derive(std.Json)
+priv struct Refusal {
+    jsonrpc: str
+    @std.Json(raw: true)
+    id: str
+    error: Unheard
 }
 
 pub fn Work.wants_stream(w: Work) -> bool { w.slow || w.token.len() > 0 }
@@ -130,16 +182,17 @@ priv fn Server.open_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, h
                 return .Answered(refused(.Null, Fault { status: 400, error: jsonrpc.RpcError.invalid_request_msg("A request id must not be null") }))
             }
             let params = match request.params { .Some(p) => p.clone(), .None => "{}" }
-            if request.method == "tools/call" {
+            let method = Method.from_name(request.method)
+            if method is .Some(.ToolsCall) {
                 let ready: Result<Work, Fault> = try s.tool_ready(caller, request.id, params, header)
                 return match move ready { .Ok(work) => .Ready(work), .Err(fault) => .Answered(refused(request.id, fault)) }
             }
-            if s.announces && (request.method == "subscriptions/listen" || request.method == "resources/subscribe" || request.method == "resources/unsubscribe") {
+            if s.announces && method is .Some(.Listen | .Subscribe | .Unsubscribe) {
                 let heard: Result<Opened, Fault> = try s.standing(caller, request.id, request.method, params, header)
                 return match move heard { .Ok(opened) => opened, .Err(fault) => .Answered(refused(request.id, fault)) }
             }
             let done: Result<str, Fault> = try s.serve(caller, request.method, params, header)
-            .Answered(match done { .Ok(result) => Answer { opens: request.method == "initialize", ..answered(request.id, result) }, .Err(fault) => refused(request.id, fault) })
+            .Answered(match done { .Ok(result) => Answer { opens: method is .Some(.Initialize), ..answered(request.id, result) }, .Err(fault) => refused(request.id, fault) })
         },
     }
 }
@@ -147,39 +200,29 @@ priv fn Server.open_one(s: Server, caller: Caller, item: jsonrpc.IncomingItem, h
 priv fn Server.serve(s: Server, sender: Caller, method: str, params: str, header: str -> Option<str>) -> str needs { Tools, Resources, Prompts } fails { Fault } {
     let asked = read_terms(method, params, header)?
     let caller = placed(sender, params)
-    if asked.version.has_handshake() {
-        match method {
-            "initialize" => s.initialized(params),
-            "ping" => "{}",
-            "tools/list" => s.tools_listed(caller, asked.version)?,
-            "resources/list" => s.resources_listed(caller, asked.version)?,
-            "resources/templates/list" => s.templates_listed(caller, asked.version)?,
-            "resources/read" => s.resource_read(caller, asked.version, params)?,
-            "prompts/list" => s.prompts_listed(caller, asked.version)?,
-            "prompts/get" => s.prompt_written(caller, asked.version, params)?,
-            _ => fail unknown_method(method, 200),
-        }
-    } else {
-        match method {
-            "server/discover" => s.discovered(),
-            "tools/list" => s.tools_listed(caller, asked.version)?,
-            "resources/list" => s.resources_listed(caller, asked.version)?,
-            "resources/templates/list" => s.templates_listed(caller, asked.version)?,
-            "resources/read" => s.resource_read(caller, asked.version, params)?,
-            "prompts/list" => s.prompts_listed(caller, asked.version)?,
-            "prompts/get" => s.prompt_written(caller, asked.version, params)?,
-            _ => fail unknown_method(method, 404),
-        }
+    let old = asked.version.has_handshake()
+    match (old, Method.from_name(method)) {
+        (true, .Some(.Initialize)) => s.initialized(params),
+        (true, .Some(.Ping)) => "{}",
+        (false, .Some(.Discover)) => s.discovered(),
+        (_, .Some(.ToolsList)) => s.tools_listed(caller, asked.version)?,
+        (_, .Some(.ResourcesList)) => s.resources_listed(caller, asked.version)?,
+        (_, .Some(.TemplatesList)) => s.templates_listed(caller, asked.version)?,
+        (_, .Some(.ResourceRead)) => s.resource_read(caller, asked.version, params)?,
+        (_, .Some(.PromptsList)) => s.prompts_listed(caller, asked.version)?,
+        (_, .Some(.PromptGet)) => s.prompt_written(caller, asked.version, params)?,
+        _ => fail unknown_method(method, if old { 200 } else { 404 }),
     }
 }
 
 priv fn Server.standing(s: Server, sender: Caller, id: jsonrpc.Id, method: str, params: str, header: str -> Option<str>) -> Opened needs { Tools, Resources, Prompts } fails { Fault } {
     let asked = read_terms(method, params, header)?
     let caller = placed(sender, params)
-    if method != "subscriptions/listen" {
+    let known = Method.from_name(method)
+    if !(known is .Some(.Listen)) {
         if !asked.version.has_handshake() || !Resources.offered() { fail not_offered(method, asked.version) }
         let .Some(uri) = text_field(params, "uri") else { fail bad_params("params needs uri") }
-        let on = method == "resources/subscribe"
+        let on = known is .Some(.Subscribe)
         if on {
             let (of, _) = located(caller, asked.version, uri)?
             if !caller.holds(of.scope) { fail s.needs_scope(of.scope) }

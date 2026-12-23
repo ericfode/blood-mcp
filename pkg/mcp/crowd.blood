@@ -97,12 +97,10 @@ pub fn Crowd.leave(mut c: Crowd, stream: u64) {
 
 pub fn Crowd.announce(mut c: Crowd, change: Change) -> bool {
     let heard = false
-    for at in 0..c.seats.len() {
-        let seat = c.seats[at].clone()
+    for seat in mut c.seats {
         if !seat.interest.covers(change) { continue }
         seat.due.note(change)
         if seat.stream > 0 { heard = true }
-        c.seats[at] = seat
     }
     heard
 }
@@ -121,7 +119,13 @@ pub fn Crowd.close(mut c: Crowd) { c.closing = true }
 
 pub fn Crowd.take(mut c: Crowd, stream: u64, most_bytes: u64) -> Option<Taken> {
     let .Some(at) = c.stream_at(stream) else { return .None }
-    let seat = c.seats[at].clone()
+    let closing = c.closing
+    let taken = c.seats[at].drain(closing, most_bytes)
+    if taken.ended { c.leave(stream) }
+    .Some(taken)
+}
+
+priv fn Seat.drain(mut seat: Seat, closing: bool, most_bytes: u64) -> Taken {
     let text = ""
     if !seat.greeted {
         seat.greeted = true
@@ -133,11 +137,12 @@ pub fn Crowd.take(mut c: Crowd, stream: u64, most_bytes: u64) -> Option<Taken> {
     }
     if text.len() == 0 && seat.beats { text.push(BEAT) }
     if text.len() > 0 { seat.beats = false }
-    let ended = c.closing && seat.due.first() is .None
-    if ended && seat.request.len() > 0 { text.push(frame("{\"jsonrpc\":\"2.0\",\"id\":${seat.request},\"result\":{\"resultType\":\"complete\",\"_meta\":${seat.label()}}}")) }
-    c.seats[at] = seat
-    if ended { c.leave(stream) }
-    .Some(Taken { text, ended })
+    let ended = closing && seat.due.first() is .None
+    if ended && seat.request.len() > 0 {
+        let result = SubscriptionEnd { result_type: "complete", meta: seat.label() }
+        text.push(frame(std.json.encode(Replied { jsonrpc: "2.0", id: seat.request.clone(), result: std.json.encode(result) })))
+    }
+    Taken { text, ended }
 }
 
 const BEAT: str = ": \n\n"
@@ -184,30 +189,88 @@ priv fn Interest.first(i: Interest) -> Option<Change> {
     if i.uris.len() > 0 { .Some(.Resource(i.uris[0].clone())) } else { .None }
 }
 
-priv fn Seat.label(s: Seat) -> str { "{\"$SUBSCRIPTION_KEY\":${s.request}}" }
+priv fn Seat.label(s: Seat) -> Label { Label { subscription: s.request.clone() } }
 
 priv fn Seat.greeting(s: Seat) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    if s.interest.tools { w.field_bool("toolsListChanged", true) }
-    if s.interest.prompts { w.field_bool("promptsListChanged", true) }
-    if s.interest.resources { w.field_bool("resourcesListChanged", true) }
-    if s.interest.uris.len() > 0 { w.field<Vec<str>>("resourceSubscriptions", s.interest.uris) }
-    w.end_object()
-    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":${s.label()},\"notifications\":${w.finish()}}}"
+    let wanted = Wanted {
+        tools_list_changed: if s.interest.tools { .Some(true) } else { .None }
+        prompts_list_changed: if s.interest.prompts { .Some(true) } else { .None }
+        resources_list_changed: if s.interest.resources { .Some(true) } else { .None }
+        resource_subscriptions: s.interest.uris.clone()
+    }
+    std.json.encode(Acknowledgement {
+        jsonrpc: "2.0"
+        method: "notifications/subscriptions/acknowledged"
+        params: Acknowledged { meta: s.label(), notifications: wanted }
+    })
 }
 
 priv fn Seat.notice(s: Seat, change: Change) -> str {
     let method = match change {
-        .Tools => "tools/list_changed",
-        .Prompts => "prompts/list_changed",
-        .Resources => "resources/list_changed",
-        .Resource { .. } => "resources/updated",
+        .Tools => "notifications/tools/list_changed",
+        .Prompts => "notifications/prompts/list_changed",
+        .Resources => "notifications/resources/list_changed",
+        .Resource { .. } => "notifications/resources/updated",
     }
-    let fields: Vec<str> = []
-    if s.request.len() > 0 { fields.push("\"_meta\":${s.label()}") }
-    if change is .Resource { uri } { fields.push("\"uri\":${std.json.encode<str>(uri)}") }
-    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/$method\",\"params\":{${std.text.join(fields, ",")}}}"
+    let meta: Option<Label> = if s.request.len() > 0 { .Some(s.label()) } else { .None }
+    let uri: Option<str> = match change { .Resource { uri } => .Some(uri.clone()), .Tools | .Prompts | .Resources => .None }
+    std.json.encode(Changed { jsonrpc: "2.0", method, params: ChangedParams { meta, uri } })
+}
+
+@derive(std.Json)
+priv struct Label {
+    @std.Json(rename: "io.modelcontextprotocol/subscriptionId", raw: true)
+    subscription: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Wanted {
+    @std.Json(omit_empty: true)
+    tools_list_changed: Option<bool>
+    @std.Json(omit_empty: true)
+    prompts_list_changed: Option<bool>
+    @std.Json(omit_empty: true)
+    resources_list_changed: Option<bool>
+    @std.Json(omit_empty: true)
+    resource_subscriptions: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Acknowledged {
+    @std.Json(rename: "_meta")
+    meta: Label
+    notifications: Wanted
+}
+
+@derive(std.Json)
+priv struct Acknowledgement {
+    jsonrpc: str
+    method: str
+    params: Acknowledged
+}
+
+@derive(std.Json)
+priv struct ChangedParams {
+    @std.Json(rename: "_meta", omit_empty: true)
+    meta: Option<Label>
+    @std.Json(omit_empty: true)
+    uri: Option<str>
+}
+
+@derive(std.Json)
+priv struct Changed {
+    jsonrpc: str
+    method: str
+    params: ChangedParams
+}
+
+@derive(std.Json)
+priv struct SubscriptionEnd {
+    @std.Json(rename: "resultType")
+    result_type: str
+    @std.Json(rename: "_meta")
+    meta: Label
 }
 
 priv fn Crowd.sit(mut c: Crowd, move seat: Seat) -> bool {
