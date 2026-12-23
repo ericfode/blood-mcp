@@ -142,7 +142,6 @@ Other libraries in this set:
 - [blood-oauth](https://github.com/ericfode/blood-oauth): OAuth 2.1 authorization server
 - [blood-passkey](https://github.com/ericfode/blood-passkey): passkey sign-in (WebAuthn)
 - [blood-pgkit](https://github.com/ericfode/blood-pgkit): PostgreSQL sessions, transactions with a known outcome, and typed rows
-- [blood-js](https://github.com/ericfode/blood-js): JavaScript and TypeScript with time and memory limits
 - [blood-workers](https://github.com/ericfode/blood-workers): work in separate processes
 - [blood-views](https://github.com/ericfode/blood-views): derived views that update only what changed
 - [blood-spacemolt](https://github.com/ericfode/blood-spacemolt): typed client and fake server for the game SpaceMolt
