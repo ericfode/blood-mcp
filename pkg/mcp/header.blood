@@ -77,7 +77,8 @@ priv fn collect_headers(node: std.json.Cursor, place: Option<Vec<str>>, mut out:
             ("default" | "const" | "enum" | "examples", _) => (),
             ("properties", .Some(path)) => collect_properties(f.value, path, mut out)?,
             ("properties" | "$$defs" | "definitions" | "patternProperties", _) => {
-                while f.value.next_field()? is .Some(inner) { collect_headers(inner.value, .None, mut out)? }
+                let named = f.value
+                while named.next_field()? is .Some(inner) { collect_headers(inner.value, .None, mut out)? }
             },
             _ => collect_headers(f.value, .None, mut out)?,
         }
