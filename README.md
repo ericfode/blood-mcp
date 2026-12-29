@@ -1,5 +1,7 @@
 # blood-mcp
 
+[![BloodPkg](https://bloodpkg.org/badge/ericfode/blood-mcp.svg)](https://bloodpkg.org/pkg/ericfode/blood-mcp/)
+
 Model Context Protocol servers and clients for [Blood](https://github.com/anomalyco/blood) 0.0.19: tools, resources, prompts and interactive pages over streamable HTTP, with input schemas made from Blood types. Servers and clients speak the 2026-07-28 protocol and the three before it (2025-11-25, 2025-06-18, 2025-03-26).
 
 ```sh
